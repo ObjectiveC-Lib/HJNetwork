@@ -31,9 +31,9 @@
 @implementation HJURLSessionDemuxTaskInfo
 
 - (instancetype)initWithTask:(NSURLSessionDataTask *)task delegate:(id<NSURLSessionDataDelegate>)delegate modes:(NSArray *)modes {
-    assert(task != nil);
-    assert(delegate != nil);
-    assert(modes != nil);
+    NSParameterAssert(task != nil);
+    NSParameterAssert(delegate != nil);
+    NSParameterAssert(modes != nil);
     
     self = [super init];
     if (self != nil) {
@@ -46,8 +46,8 @@
 }
 
 - (void)performBlock:(dispatch_block_t)block {
-    assert(self.delegate != nil);
-    assert(self.thread != nil);
+    NSParameterAssert(self.delegate != nil);
+    NSParameterAssert(self.thread != nil);
     [self performSelector:@selector(performBlockOnClientThread:)
                  onThread:self.thread
                withObject:[block copy]
@@ -56,7 +56,7 @@
 }
 
 - (void)performBlockOnClientThread:(dispatch_block_t)block {
-    assert([NSThread currentThread] == self.thread);
+    NSParameterAssert([NSThread currentThread] == self.thread);
     block();
 }
 
@@ -79,7 +79,7 @@
 @implementation HJURLSessionDemux
 
 - (instancetype)init {
-    return [self initWithConfiguration:nil];
+    return [self initWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration]];
 }
 
 - (instancetype)initWithConfiguration:(NSURLSessionConfiguration *)configuration {
@@ -106,15 +106,15 @@
     NSURLSessionDataTask *task;
     HJURLSessionDemuxTaskInfo *taskInfo;
     
-    assert(request != nil);
-    assert(delegate != nil);
+    NSParameterAssert(request != nil);
+    NSParameterAssert(delegate != nil);
     
     if ([modes count] == 0) {
         modes = @[ NSDefaultRunLoopMode ];
     }
     
     task = [self.session dataTaskWithRequest:request];
-    assert(task != nil);
+    NSParameterAssert(task != nil);
     
     taskInfo = [[HJURLSessionDemuxTaskInfo alloc] initWithTask:task delegate:delegate modes:modes];
     
@@ -128,11 +128,9 @@
 - (HJURLSessionDemuxTaskInfo *)taskInfoForTask:(NSURLSessionTask *)task {
     HJURLSessionDemuxTaskInfo *taskInfo;
     
-    //    assert(task != nil);
     
     @synchronized (self) {
         taskInfo = self.taskInfoByTaskID[@(task.taskIdentifier)];
-        //        assert(taskInfo != nil);
     }
     return taskInfo;
 }
@@ -260,7 +258,7 @@ didReceiveResponse:(NSURLResponse *)response
 
 - (void)URLSession:(NSURLSession *)session
               task:(NSURLSessionTask *)task
-didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics API_AVAILABLE(macosx(10.12), ios(10.0), watchos(3.0), tvos(10.0)) {
+didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics {
     HJURLSessionDemuxTaskInfo *taskInfo = [self taskInfoForTask:task];
     if ([taskInfo.delegate respondsToSelector:@selector(URLSession:task:didFinishCollectingMetrics:)]) {
         [taskInfo performBlock:^{

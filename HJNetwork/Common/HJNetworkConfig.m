@@ -7,60 +7,46 @@
 //
 
 #import "HJNetworkConfig.h"
+#if __has_include(<AFNetworking/AFNetworking.h>)
 #import <AFNetworking/AFNetworking.h>
+#else
+#import "AFNetworking.h"
+#endif
+#import "HJNetworkLog.h"
 #import "HJNetworkMetrics.h"
 #import "HJCredentialChallenge.h"
 
-NSString *const HJRequestCacheErrorDomain = @"com.hj.request.caching";
+/// What the default blocks read. They capture this instead of the config: no retain cycle, and certificate pinning
+/// still applies when a block outlives its config.
+@interface HJNetworkConfigState : NSObject
+@property (atomic, strong) AFSecurityPolicy *securityPolicy;
+@property (atomic, copy) NSArray<NSString *> *trustedCertificateFingerprints;
+@property (atomic, assign) BOOL debugLogEnabled;
+@end
 
-void HJLog(NSString *consolePrefix, NSString *format, ...) {
-#ifdef DEBUG
-    NSString *prefix = @"[HJNetwork]";
-    if (consolePrefix && consolePrefix.length) {
-        prefix = consolePrefix;
-    }
-    NSString *logFormat = [NSString stringWithFormat:@"%@ : %@", prefix, format];
-    va_list argptr;
-    va_start(argptr, format);
-    NSLogv(logFormat, argptr);
-    va_end(argptr);
-#endif
-}
+@implementation HJNetworkConfigState
+@end
 
 @implementation HJNetworkConfig {
-    NSMutableArray<id<HJUrlFilterProtocol>> *_urlFilters;
+    HJNetworkConfigState *_state;
 }
 
-+ (HJNetworkConfig *)sharedConfig {
-    static id sharedInstance = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        sharedInstance = [[self alloc] initConfig];
-    });
-    return sharedInstance;
-}
-
-- (instancetype)initConfig {
-    self = [self init];
-    if (self) {
-        _baseUrl = nil;
-        _cdnUrl = nil;
-        _urlFilters = [NSMutableArray array];
-    }
-    return self;
++ (instancetype)config {
+    return [[self alloc] init];
 }
 
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _debugLogEnabled = NO;
-        _securityPolicy = [AFSecurityPolicy defaultPolicy];
+        HJNetworkConfigState *state = [HJNetworkConfigState new];
+        state.securityPolicy = [AFSecurityPolicy defaultPolicy];
+        _state = state;
         _sessionConfiguration = [NSURLSessionConfiguration defaultSessionConfiguration];
         _sessionAuthenticationChallengeHandler = ^id _Nullable(NSURLSession * _Nonnull session,
                                                                NSURLSessionTask * _Nonnull task,
                                                                NSURLAuthenticationChallenge * _Nonnull challenge,
                                                                void (^ _Nonnull completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential * _Nullable)) {
-            NSString *host = task.currentRequest.allHTTPHeaderFields[@"host"];;
+            NSString *host = task.currentRequest.allHTTPHeaderFields[@"host"];
             if (!host || [HJCredentialChallenge isIPAddress:host]) {
                 host = task.currentRequest.URL.host;
             }
@@ -68,6 +54,8 @@ void HJLog(NSString *consolePrefix, NSString *format, ...) {
             __block NSURLSessionAuthChallengeDisposition disposition = NSURLSessionAuthChallengePerformDefaultHandling;
             [HJCredentialChallenge challenge:challenge
                                         host:host
+                              securityPolicy:state.securityPolicy
+                         trustedFingerprints:state.trustedCertificateFingerprints
                            completionHandler:^(NSURLSessionAuthChallengeDisposition disp, NSURLCredential * _Nullable cred) {
                 disposition = disp;
                 credential = cred;
@@ -79,53 +67,38 @@ void HJLog(NSString *consolePrefix, NSString *format, ...) {
             }
             return credential;
         };
-        _connectionAuthenticationChallengeHandler = ^(NSURLConnection * _Nonnull connection,
-                                                      NSURLAuthenticationChallenge * _Nonnull challenge) {
-            NSString *host = connection.currentRequest.allHTTPHeaderFields[@"host"];;
-            if (!host || [HJCredentialChallenge isIPAddress:host]) {
-                host = connection.currentRequest.URL.host;
-            }
-            __block NSURLCredential *credential = nil;
-            __block NSURLSessionAuthChallengeDisposition disposition = NSURLSessionAuthChallengePerformDefaultHandling;
-            [HJCredentialChallenge challenge:challenge
-                                        host:host
-                           completionHandler:^(NSURLSessionAuthChallengeDisposition disp, NSURLCredential * _Nullable cred) {
-                disposition = disp;
-                credential = cred;
-            }];
-            
-            if ([challenge previousFailureCount] == 0) {
-                if (credential) {
-                    [[challenge sender] useCredential:credential forAuthenticationChallenge:challenge];
-                } else {
-                    [[challenge sender] continueWithoutCredentialForAuthenticationChallenge:challenge];
-                }
-            } else {
-                [[challenge sender] continueWithoutCredentialForAuthenticationChallenge:challenge];
-            }
+        _collectingMetricsBlock = ^(NSURLSession * _Nonnull session,
+                                    NSURLSessionTask * _Nonnull task,
+                                    NSURLSessionTaskMetrics * _Nonnull metrics) {
+            HJNetworkMetrics *metric = [[HJNetworkMetrics alloc] initWithMetrics:metrics session:session task:task];
+            if (state.debugLogEnabled) HJLog(nil, @"%@", metric);
         };
-        if (@available(iOS 10.0, *)) {
-            _collectingMetricsBlock = ^(NSURLSession * _Nonnull session,
-                                        NSURLSessionTask * _Nonnull task,
-                                        NSURLSessionTaskMetrics * _Nonnull metrics) {
-                HJNetworkMetrics *metric = [[HJNetworkMetrics alloc] initWithMetrics:metrics session:session task:task];
-                if (_debugLogEnabled) HJLog(nil, @"%@", metric);
-            };
-        }
     }
     return self;
 }
 
-- (void)addUrlFilter:(id<HJUrlFilterProtocol>)filter {
-    [_urlFilters addObject:filter];
+- (AFSecurityPolicy *)securityPolicy {
+    return _state.securityPolicy;
 }
 
-- (void)clearUrlFilter {
-    [_urlFilters removeAllObjects];
+- (void)setSecurityPolicy:(AFSecurityPolicy *)securityPolicy {
+    _state.securityPolicy = securityPolicy;
 }
 
-- (NSArray<id<HJUrlFilterProtocol>> *)urlFilters {
-    return [_urlFilters copy];
+- (NSArray<NSString *> *)trustedCertificateFingerprints {
+    return _state.trustedCertificateFingerprints;
+}
+
+- (void)setTrustedCertificateFingerprints:(NSArray<NSString *> *)trustedCertificateFingerprints {
+    _state.trustedCertificateFingerprints = trustedCertificateFingerprints;
+}
+
+- (BOOL)debugLogEnabled {
+    return _state.debugLogEnabled;
+}
+
+- (void)setDebugLogEnabled:(BOOL)debugLogEnabled {
+    _state.debugLogEnabled = debugLogEnabled;
 }
 
 #pragma mark - NSObject

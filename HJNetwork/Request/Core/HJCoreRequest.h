@@ -10,9 +10,10 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-FOUNDATION_EXPORT NSString *const HJRequestValidationErrorDomain;
+/// The response arrived, but it is not valid. Errors of the connection keep the domain of the system.
+FOUNDATION_EXPORT NSErrorDomain const HJRequestValidationErrorDomain;
 
-NS_ENUM(NSInteger) {
+typedef NS_ERROR_ENUM(HJRequestValidationErrorDomain, HJRequestValidationError) {
     HJRequestValidationErrorInvalidStatusCode = -8,
     HJRequestValidationErrorInvalidJSONFormat = -9,
     HJRequestValidationErrorInvalidCustomError = -10,
@@ -70,15 +71,17 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 @end
 
 @class HJDNSNode;
+@class HJNetworkAgent;
 
 @interface HJCoreRequest : NSObject
-@property (nonatomic, strong, readonly) NSURLSessionTask *requestTask;
-@property (nonatomic, strong, readonly) NSURLRequest *currentRequest;
-@property (nonatomic, strong, readonly) NSURLRequest *originalRequest;
+/// nil before the first start, and while the cache is read or when the answer came from it
+@property (atomic, strong, readonly, nullable) NSURLSessionTask *requestTask;
+@property (nonatomic, strong, readonly, nullable) NSURLRequest *currentRequest;
+@property (nonatomic, strong, readonly, nullable) NSURLRequest *originalRequest;
 /// The cache policy of the receiver. Default is NSURLRequestUseProtocolCachePolicy
 @property (nonatomic, assign) NSURLRequestCachePolicy requestCachePolicy;
 
-@property (nonatomic, strong, readonly) NSHTTPURLResponse *response;
+@property (nonatomic, strong, readonly, nullable) NSHTTPURLResponse *response;
 @property (nonatomic, assign, readonly) NSInteger responseStatusCode;
 @property (nonatomic, strong, readonly, nullable) NSDictionary *responseHeaders;
 @property (nonatomic, strong, readonly, nullable) NSData *responseData;
@@ -102,6 +105,10 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 
 #pragma mark - Request Configuration
 
+///  Sends this request. Default is the shared agent of `agentClass`; set another one, or override the getter in a class,
+///  to use an agent made with `agentWithConfig:`. Changes apply from the next start on. nil: the default again.
+@property (nonatomic, strong, null_resettable) HJNetworkAgent *networkAgent;
+
 ///  Tag can be used to identify request. Default value is 0.
 @property (nonatomic, assign) NSInteger tag;
 
@@ -122,6 +129,7 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 ///              be saved to this path automatically, otherwise the response will be saved to `responseData`
 ///              and `responseString`. For this to work, server must support `Range` and response with
 ///              proper `Last-Modified` and/or `Etag`. See `NSURLSessionDownloadTask` for more detail.
+///              A directory can be used for several downloads at the same time, the file name is taken from the URL.
 @property (nonatomic, strong, nullable) NSString *resumableDownloadPath;
 ///  Default is NO.
 @property (nonatomic, assign) BOOL ignoreResumableData;
@@ -129,8 +137,10 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 @property (nonatomic, copy, nullable) AFURLSessionTaskProgressBlock uploadProgressBlock;
 
 ///  This can be use to construct HTTP body when needed in POST request. Default is nil.
+///  Kept after the request has ended, so that it can be started again: do not capture the request strongly.
 @property (nonatomic, copy, nullable) AFConstructingBlock constructingBodyBlock;
 
+///  The completion and progress blocks are cleared when the request ends, just before the callbacks.
 - (void)clearCompletionBlock;
 
 - (void)setCompletionBlockWithSuccess:(nullable HJRequestCompletionBlock)success
@@ -140,7 +150,10 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 
 #pragma mark - Request Action
 
+///  A request can be started again, also in its callbacks. Only the last run is reported.
 - (void)start;
+///  The accessories are told right away, if the request was running. Then the failure block
+///  is called with `NSURLErrorCancelled`, the delegate is not.
 - (void)stop;
 - (void)startWithCompletionBlockWithSuccess:(nullable HJRequestCompletionBlock)success
                                     failure:(nullable HJRequestCompletionBlock)failure;
@@ -149,6 +162,9 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
                                    loadMore:(BOOL)loadMore;
 
 #pragma mark - Subclass Override
+
+///  The class whose shared agent is the default of `networkAgent`. Default is HJNetworkAgent.
++ (Class)agentClass;
 
 - (void)requestCompletePreprocessor;
 

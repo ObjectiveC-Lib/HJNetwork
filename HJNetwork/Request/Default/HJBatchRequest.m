@@ -8,12 +8,15 @@
 
 #import "HJBatchRequest.h"
 #import "HJNetworkPrivate.h"
-#import "HJBatchRequestAgent.h"
+#import "HJRequestGroupRun.h"
 #import "HJBaseRequest.h"
 
-@interface HJBatchRequest() <HJRequestDelegate>
-@property (nonatomic) NSInteger finishedCount;
-@property (nonatomic, strong, readwrite) NSMutableArray<HJBaseRequest *> *failedRequestArray;
+@interface HJBatchRequest()
+@property (nonatomic, strong, readwrite) HJBaseRequest *failedRequest;
+@property (nonatomic, strong, readwrite) NSArray<HJBaseRequest *> *failedRequestArray;
+@property (nonatomic, strong, readwrite) NSError *error;
+/// nil when the batch is not running
+@property (atomic, strong) HJRequestGroupRun *run;
 @end
 
 
@@ -23,8 +26,7 @@
     self = [super init];
     if (self) {
         _requestArray = [requestArray copy];
-        _failedRequestArray = @[].mutableCopy;
-        _finishedCount = 0;
+        _failedRequestArray = @[];
         for (HJBaseRequest * req in _requestArray) {
             if (![req isKindOfClass:[HJBaseRequest class]]) {
                 HJLog(nil, @"Error, request item must be HJBaseRequest instance.");
@@ -36,29 +38,62 @@
 }
 
 - (void)start {
-    if (_finishedCount > 0) {
+    HJRequestGroupRun *last = self.run;
+    if (last && !last.isStopped) {
         HJLog(nil, @"Error! Batch request has already started.");
         return;
     }
-    _failedRequest = nil;
-    [[HJBatchRequestAgent sharedAgent] addBatchRequest:self];
-    [self toggleAccessoriesWillStartCallBack];
+    HJRequestGroupRun *run = [HJRequestGroupRun new];
+    self.run = run;
+    self.error = nil;
+    self.failedRequest = nil;
+    self.failedRequestArray = @[];
+    HJNotifyAccessories(self.requestAccessories, @selector(requestWillStart:), self);
     
-    for (HJBaseRequest * req in _requestArray) {
-        req.delegate = self;
+    // The same request can be in the array twice
+    NSMutableOrderedSet<HJBaseRequest *> *waiting = [NSMutableOrderedSet orderedSetWithArray:_requestArray];
+    // Those that have not ended, only used on the main queue
+    NSMutableSet<HJBaseRequest *> *pending = [waiting.set mutableCopy];
+    BOOL empty = waiting.count == 0;
+    while (waiting.count > 0 && !run.isStopped) {
+        if (self.run != run) return;  // started again by a callback
+        HJBaseRequest *req = waiting.firstObject;
+        [waiting removeObjectAtIndex:0];
+        req.delegate = nil;
         req.loadMore = self.loadMore;
         [req clearCompletionBlock];
+        // Keeps the batch while it runs: the request releases the block when it calls it
+        req.groupCompletionBlock = ^(HJBaseRequest *request, BOOL succeed) {
+            [self request:request didEnd:succeed pending:pending run:run];
+        };
         [req start];
+        if (run.isStopped) [req stop];  // `stop` can have missed it
+    }
+    
+    if (empty || waiting.count > 0) {
+        // Empty, or stopped before all have started
+        NSSet *unstarted = [waiting.set copy];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [pending minusSet:unstarted];
+            if (pending.count == 0) [self finishRun:run];
+        });
     }
 }
 
 - (void)stop {
-    [self toggleAccessoriesWillStopCallBack];
-    _delegate = nil;
+    HJRequestGroupRun *run = self.run;
+    if (!run) {
+        self.loadMore = NO;
+        [self clearCompletionBlock];
+        return;
+    }
+    if (![run stop]) return;
+    
+    HJNotifyAccessories(self.requestAccessories, @selector(requestWillStop:), self);
     self.loadMore = NO;
-    [self clearRequest];
-    [self toggleAccessoriesDidStopCallBack];
-    [[HJBatchRequestAgent sharedAgent] removeBatchRequest:self];
+    // They end as cancelled, and with the last one the batch
+    for (HJBaseRequest *req in _requestArray) [req stop];
+    HJNotifyAccessories(self.requestAccessories, @selector(requestDidStop:), self);
 }
 
 - (void)startWithCompletionBlockWithSuccess:(void (^)(HJBatchRequest *batchRequest))success
@@ -98,50 +133,42 @@
     return result;
 }
 
-- (void)dealloc {
-    [self clearRequest];
-}
+#pragma mark - Private
 
-#pragma mark - Network Request Delegate
-
-- (void)requestFinished:(HJBaseRequest *)request {
-    _finishedCount++;
-    if (_finishedCount == _requestArray.count) {
-        if (_failedRequestArray.count) {
-            [self handleFailedRequest];
-        } else {
-            [self toggleAccessoriesWillStopCallBack];
-            if ([_delegate respondsToSelector:@selector(batchRequestFinished:)]) {
-                [_delegate batchRequestFinished:self];
-            }
-            if (_successCompletionBlock) {
-                _successCompletionBlock(self);
-            }
-            [self clearCompletionBlock];
-            [self toggleAccessoriesDidStopCallBack];
-            [[HJBatchRequestAgent sharedAgent] removeBatchRequest:self];
-        }
-    }
-}
-
-- (void)requestFailed:(HJBaseRequest *)request {
-    _finishedCount++;
-    [_failedRequestArray addObject:request];
-    if (!_failedRequest) {
-        _failedRequest = request;
-    }
+- (void)request:(HJBaseRequest *)request didEnd:(BOOL)succeed pending:(NSMutableSet *)pending run:(HJRequestGroupRun *)run {
+    if (self.run != run) return;
     
-    if (_finishedCount == _requestArray.count) {
-        [self handleFailedRequest];
+    [pending removeObject:request];
+    if (!succeed) {
+        if (!self.failedRequest) self.failedRequest = request;
+        self.failedRequestArray = [self.failedRequestArray arrayByAddingObject:request];
     }
+    if (pending.count == 0) [self finishRun:run];
 }
 
-- (void)clearRequest {
-    for (HJBaseRequest * req in _requestArray) {
-        [req stop];
-    }
-    [_failedRequestArray removeAllObjects];
+- (void)finishRun:(HJRequestGroupRun *)run {
+    if (self.run != run || ![run end]) return;
+    
+    // The batch has ended before the callbacks: they can start it again
+    self.run = nil;
+    BOOL stopped = run.isStopped;
+    BOOL succeed = !stopped && !self.failedRequest;
+    self.error = stopped ? HJCancelledError() : self.failedRequest.error;
+    
+    if (!stopped) HJNotifyAccessories(self.requestAccessories, @selector(requestWillStop:), self);
+    
+    void (^completion)(HJBatchRequest *) = succeed ? self.successCompletionBlock : self.failureCompletionBlock;
     [self clearCompletionBlock];
+    
+    id<HJBatchRequestDelegate> delegate = _delegate;
+    if (succeed) {
+        if ([delegate respondsToSelector:@selector(batchRequestFinished:)]) [delegate batchRequestFinished:self];
+    } else {
+        if ([delegate respondsToSelector:@selector(batchRequestFailed:)]) [delegate batchRequestFailed:self];
+    }
+    if (completion) completion(self);
+    
+    if (!stopped) HJNotifyAccessories(self.requestAccessories, @selector(requestDidStop:), self);
 }
 
 #pragma mark - Request Accessoies
@@ -151,26 +178,6 @@
         self.requestAccessories = [NSMutableArray array];
     }
     [self.requestAccessories addObject:accessory];
-}
-
-#pragma mark - Private
-
-- (void)handleFailedRequest {
-    [self toggleAccessoriesWillStopCallBack];
-    
-    // Callback
-    if ([_delegate respondsToSelector:@selector(batchRequestFailed:)]) {
-        [_delegate batchRequestFailed:self];
-    }
-    if (_failureCompletionBlock) {
-        _failureCompletionBlock(self);
-    }
-    
-    // Clear
-    [self clearCompletionBlock];
-    
-    [self toggleAccessoriesDidStopCallBack];
-    [[HJBatchRequestAgent sharedAgent] removeBatchRequest:self];
 }
 
 @end

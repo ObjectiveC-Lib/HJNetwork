@@ -35,7 +35,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Note this will be called if one of the requests fails.
 @property (nonatomic, copy, nullable) void (^failureCompletionBlock)(HJBatchRequest *);
 
-///  The first request that failed (and causing the batch request to fail).
+///  Why the batch failed: `NSURLErrorCancelled` after `stop`, otherwise the error of `failedRequest`.
+@property (nonatomic, strong, readonly, nullable) NSError *error;
+
+///  The first request that failed (and causing the batch request to fail). nil if the batch was stopped before one did.
 @property (nonatomic, strong, readonly, nullable) HJBaseRequest *failedRequest;
 
 @property (nonatomic, strong, readonly, nullable) NSArray<HJBaseRequest *> *failedRequestArray;
@@ -52,8 +55,13 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)clearCompletionBlock;
 
+///  A batch can be started again after it has ended, also in its callbacks.
+///  An empty batch finishes successfully. The batch is kept while it runs.
 - (void)start;
 
+///  Cancels the requests that have not ended. The accessories are told right away, if the batch was running. Then the
+///  delegate and the failure block are called once, with `NSURLErrorCancelled` as `error`; not if the batch is started
+///  again before.
 - (void)stop;
 
 - (void)startWithCompletionBlockWithSuccess:(nullable void (^)(HJBatchRequest *batchRequest))success

@@ -7,34 +7,19 @@
 
 #import "DMUploadRequest.h"
 
-#if TARGET_OS_IOS || TARGET_OS_WATCH || TARGET_OS_TV
-#import <MobileCoreServices/MobileCoreServices.h>
-#else
-#import <CoreServices/CoreServices.h>
-#endif
-
-static inline NSString * DMContentTypeForPathExtension(NSString *extension) {
-    NSString *UTI = (__bridge_transfer NSString *)UTTypeCreatePreferredIdentifierForTag(kUTTagClassFilenameExtension, (__bridge CFStringRef)extension, NULL);
-    NSString *contentType = (__bridge_transfer NSString *)UTTypeCopyPreferredTagWithClass((__bridge CFStringRef)UTI, kUTTagClassMIMEType);
-    if (!contentType) {
-        return @"application/octet-stream";
-    } else {
-        return contentType;
-    }
-}
+#import <HJNetwork/HJUpload.h>
 
 @implementation DMUploadRequest {
     NSString *_path;
 }
 
-- (void)dealloc {
-    NSLog(@"DMUploadRequest dealloc");
-}
+@synthesize taskKey = _taskKey, taskProgress = _taskProgress, taskCompletion = _taskCompletion;
 
 - (instancetype)initWithPath:(nullable NSString *)path {
     self = [super init];
     if (self) {
-        _path = path;
+        _path = [path copy];
+        _taskKey = NSUUID.UUID.UUIDString;
     }
     return self;
 }
@@ -49,26 +34,18 @@ static inline NSString * DMContentTypeForPathExtension(NSString *extension) {
 
 - (AFConstructingBlock)constructingBodyBlock {
     return ^(id<AFMultipartFormData> formData) {
-        NSURL *url = [NSURL URLWithString:self->_path];
-        NSData *data = [NSData dataWithContentsOfFile:self->_path];
-        NSString *name = [[url.lastPathComponent componentsSeparatedByString:@"."] objectAtIndex:0];
-        [formData appendPartWithFileData:data
+        NSString *name = self->_path.lastPathComponent;
+        [formData appendPartWithFileData:[NSData dataWithContentsOfFile:self->_path] ?: [NSData data]
                                     name:name
                                 fileName:name
-                                mimeType:DMContentTypeForPathExtension(self->_path)];
+                                mimeType:HJUploadContentTypeForPathExtension(self->_path.pathExtension)];
     };
 }
 
 #pragma mark - HJTaskProtocol
 
-- (BOOL)allowBackground {
+- (BOOL)taskAllowBackground {
     return YES;
-}
-
-- (HJTaskKey)taskKey {
-    NSURL *url = [NSURL URLWithString:_path];
-    NSString *name = [[url.lastPathComponent componentsSeparatedByString:@"."] objectAtIndex:0];
-    return HJCreateTaskKey(name);
 }
 
 - (void)startTask {
@@ -77,19 +54,19 @@ static inline NSString * DMContentTypeForPathExtension(NSString *extension) {
     self.uploadProgressBlock = ^(NSProgress * _Nonnull progress) {
         __strong typeof(_self) self = _self;
         if (self.taskProgress) {
-            self.taskProgress(self.taskKey, progress);
+            self.taskProgress(progress);
         }
     };
     
     [self startWithCompletionBlockWithSuccess:^(__kindof HJCoreRequest * _Nonnull request) {
         __strong typeof(_self) self = _self;
         if (self.taskCompletion) {
-            self.taskCompletion(self.taskKey, HJTaskStageFinished, request.responseJSONObject, nil);
+            self.taskCompletion(request.responseJSONObject, nil);
         }
     } failure:^(__kindof HJCoreRequest * _Nonnull request) {
         __strong typeof(_self) self = _self;
         if (self.taskCompletion) {
-            self.taskCompletion(self.taskKey, HJTaskStageFinished, nil, request.error);
+            self.taskCompletion(nil, request.error);
         }
     }];
 }

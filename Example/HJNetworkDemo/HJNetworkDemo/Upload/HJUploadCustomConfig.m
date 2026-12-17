@@ -6,6 +6,7 @@
 //
 
 #import "HJUploadCustomConfig.h"
+#import <CommonCrypto/CommonCryptor.h>
 
 @implementation HJUploadCustomConfig
 
@@ -23,31 +24,26 @@
     return self;
 }
 
-+ (instancetype)defaultConfig {
-    HJUploadCustomConfig *config = [[HJUploadCustomConfig alloc] init];
-    return config;
+/// The random start value, and the data filled up to the next block
+static unsigned long long DMEncryptedSize(unsigned long long size) {
+    return kCCBlockSizeAES128 + (size / kCCBlockSizeAES128 + 1) * kCCBlockSizeAES128;
 }
 
 - (unsigned long long)cryptoDataSize:(unsigned long long)size {
-    if (size <= 0) return 0;
-    if (!self.cryptoEnable) return size;
-    
-    NSUInteger bufferCount = 0;
-    if ((size % self.bufferSize) == 0) {
-        bufferCount = size / self.bufferSize;
-    } else {
-        bufferCount = (size / self.bufferSize) + 1;
-    }
-    
-    long long cryptoSize = size + bufferCount * HJCryptoBufferExtendSize;
-    return cryptoSize;
+    unsigned long long rest = size % self.bufferSize;
+    return size / self.bufferSize * DMEncryptedSize(self.bufferSize) + (rest > 0 ? DMEncryptedSize(rest) : 0);
 }
 
 - (NSData *)cryptoData:(NSData *)data {
-    if (!data) return data;
-    if (!self.cryptoEnable) return data;
-    
-    return data;
+    // Only for the example: an app gets its key from a safe place
+    static const uint8_t key[kCCKeySizeAES256] = "HJNetwork example key, not safe";
+    NSMutableData *result = [NSMutableData dataWithLength:(NSUInteger)DMEncryptedSize(data.length)];
+    uint8_t *bytes = result.mutableBytes;
+    if (SecRandomCopyBytes(kSecRandomDefault, kCCBlockSizeAES128, bytes) != errSecSuccess) return nil;
+    size_t length = 0;
+    CCCryptorStatus status = CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionPKCS7Padding, key, sizeof(key), bytes,
+                                     data.bytes, data.length, bytes + kCCBlockSizeAES128, result.length - kCCBlockSizeAES128, &length);
+    return status == kCCSuccess ? result : nil;
 }
 
 @end

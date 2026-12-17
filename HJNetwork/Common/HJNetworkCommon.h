@@ -12,15 +12,21 @@
 #if __has_include(<HJNetwork/HJNetworkCommon.h>)
 #import <HJNetwork/HJCredentialChallenge.h>
 #import <HJNetwork/HJDNSNode.h>
+#import <HJNetwork/HJNetworkCacheStorage.h>
 #import <HJNetwork/HJNetworkConfig.h>
 #import <HJNetwork/HJNetworkMetrics.h>
-#import <HJNetwork/HJFileManager.h>
+#import <HJNetwork/HJNetworkLog.h>
+#import <HJNetwork/HJRetryPolicy.h>
+#import <HJNetwork/HJNetworkUtility.h>
 #elif __has_include("HJNetworkCommon.h")
 #import "HJCredentialChallenge.h"
 #import "HJDNSNode.h"
+#import "HJNetworkCacheStorage.h"
 #import "HJNetworkConfig.h"
 #import "HJNetworkMetrics.h"
-#import "HJFileManager.h"
+#import "HJNetworkLog.h"
+#import "HJRetryPolicy.h"
+#import "HJNetworkUtility.h"
 #endif
 
 #endif /* HJNetworkCommon_h */

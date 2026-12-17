@@ -24,7 +24,9 @@
      responseSerializerType:(HJResponseSerializerType)responseSerializerType {
     self = [super init];
     if (self) {
-        _requestUrl = requestUrl;
+        _requestUrl = [requestUrl copy];
+        _requestArgument = requestArgument;
+        _headerField = [headerField copy];
         _requestMethod = requestMethod;
         _requestSerializerType = requestSerializerType;
         _responseSerializerType = responseSerializerType;

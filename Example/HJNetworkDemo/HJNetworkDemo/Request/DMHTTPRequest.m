@@ -37,13 +37,4 @@
     return _method;
 }
 
-- (BOOL)customErrorValidator:(NSError * _Nullable __autoreleasing *)error {
-    if (error) {
-        *error = [NSError errorWithDomain:HJRequestValidationErrorDomain
-                                     code:HJRequestValidationErrorInvalidStatusCode
-                                 userInfo:@{NSLocalizedDescriptionKey:@"ddddddddddddd"}];
-    }
-    return NO;
-}
-
 @end

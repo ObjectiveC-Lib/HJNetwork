@@ -7,15 +7,9 @@
 //
 
 #import <Foundation/Foundation.h>
-#import <CommonCrypto/CommonDigest.h>
-
-#if TARGET_OS_IOS || TARGET_OS_WATCH || TARGET_OS_TV
-#import <MobileCoreServices/MobileCoreServices.h>
-#else
-#import <CoreServices/CoreServices.h>
-#endif
-
 #import "HJUploadConfig.h"
+
+NS_ASSUME_NONNULL_BEGIN
 
 typedef NS_ENUM(NSUInteger, HJDirectoryType) {
     HJDirectoryTypeNone = 0,
@@ -43,203 +37,41 @@ typedef NS_ENUM(NSInteger, HJFileType) {
     HJFileTypeAudio = 3,    /// 音频
 };
 
-static inline NSString * _Nullable HJUploadContentTypeForPathExtension(NSString * _Nullable extension) {
-    NSString *UTI = (__bridge_transfer NSString *)UTTypeCreatePreferredIdentifierForTag(kUTTagClassFilenameExtension, (__bridge CFStringRef)extension, NULL);
-    NSString *contentType = (__bridge_transfer NSString *)UTTypeCopyPreferredTagWithClass((__bridge CFStringRef)UTI, kUTTagClassMIMEType);
-    if (!contentType) {
-        return @"application/octet-stream";
-    } else {
-        return contentType;
-    }
-}
+/// 扩展名（"jpg"，不是路径）对应的 MIME 类型，未知时返回 application/octet-stream
+FOUNDATION_EXPORT NSString *HJUploadContentTypeForPathExtension(NSString * _Nullable extension);
 
-static inline NSString * _Nullable HJStringMD5String(NSString * _Nullable string) {
-    if (!string) return nil;
-    
-    const char *value = [string UTF8String];
-    unsigned char outputBuffer[CC_MD5_DIGEST_LENGTH];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    CC_MD5(value, (CC_LONG)strlen(value), outputBuffer);
-#pragma clang diagnostic pop
-    
-    NSMutableString *key = [[NSMutableString alloc] initWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
-    for (NSInteger count = 0; count < CC_MD5_DIGEST_LENGTH; count++){
-        [key appendFormat:@"%02x", outputBuffer[count]];
-    }
-    return key;
-}
-
-static inline NSString * _Nullable HJDataMD5String(NSData * _Nullable data) {
-    if (!data) return nil;
-    
-    unsigned char outputBuffer[CC_MD5_DIGEST_LENGTH];
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    CC_MD5(data.bytes, (CC_LONG)(data.length), outputBuffer);
-#pragma clang diagnostic pop
-    
-    NSMutableString *key = [[NSMutableString alloc] initWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
-    for (NSInteger count = 0; count < CC_MD5_DIGEST_LENGTH; count++) {
-        [key appendFormat:@"%02x", outputBuffer[count]];
-    }
-    return key;
-}
-
-static inline CFStringRef _Nullable HJFileMD5CFString(CFStringRef _Nullable filePath, size_t bufferSize) {
-    // Declare needed variables
-    CFStringRef result = NULL;
-    CFReadStreamRef readStream = NULL;
-    // Get the file URL
-    CFURLRef fileURL = CFURLCreateWithFileSystemPath(kCFAllocatorDefault, (CFStringRef)filePath, kCFURLPOSIXPathStyle, (Boolean)false);
-    if (!fileURL) {
-        if (readStream) {
-            CFReadStreamClose(readStream);
-            CFRelease(readStream);
-        }
-        if (fileURL) {
-            CFRelease(fileURL);
-        }
-        return result;
-    }
-    
-    // Create and open the read stream
-    readStream = CFReadStreamCreateWithFile(kCFAllocatorDefault, (CFURLRef)fileURL);
-    if (!readStream) {
-        if (readStream) {
-            CFReadStreamClose(readStream);
-            CFRelease(readStream);
-        }
-        if (fileURL) {
-            CFRelease(fileURL);
-        }
-        return result;
-    }
-    
-    bool didSucceed = (bool)CFReadStreamOpen(readStream);
-    if (!didSucceed) {
-        if (readStream) {
-            CFReadStreamClose(readStream);
-            CFRelease(readStream);
-        }
-        if (fileURL) {
-            CFRelease(fileURL);
-        }
-        return result;
-    }
-    
-    // Initialize the hash object
-    CC_MD5_CTX hashObject;
-    CC_MD5_Init(&hashObject);
-    
-    // Feed the data to the hash object
-    bool hasMoreData = true;
-    while (hasMoreData) {
-        uint8_t buffer[bufferSize];
-        CFIndex readBytesCount = CFReadStreamRead(readStream, (UInt8 *)buffer, (CFIndex)sizeof(buffer));
-        if (readBytesCount == -1) break;
-        if (readBytesCount == 0) {
-            hasMoreData = false;
-            continue;
-        }
-        CC_MD5_Update(&hashObject, (const void *)buffer, (CC_LONG)readBytesCount);
-    }
-    
-    // Check if the read operation succeeded
-    didSucceed = !hasMoreData;
-    // Compute the hash digest
-    unsigned char digest[CC_MD5_DIGEST_LENGTH];
-    CC_MD5_Final(digest, &hashObject);
-    // Abort if the read operation failed
-    if (!didSucceed) {
-        if (readStream) {
-            CFReadStreamClose(readStream);
-            CFRelease(readStream);
-        }
-        if (fileURL) {
-            CFRelease(fileURL);
-        }
-        return result;
-    }
-    
-    // Compute the string result
-    char hash[2 * sizeof(digest) + 1];
-    for (size_t i = 0; i < sizeof(digest); ++i) {
-        snprintf(hash + (2 * i), 3, "%02x", (int)(digest[i]));
-    }
-    result = CFStringCreateWithCString(kCFAllocatorDefault, (const char *)hash, kCFStringEncodingUTF8);
-    
-    if (readStream) {
-        CFReadStreamClose(readStream);
-        CFRelease(readStream);
-    }
-    if (fileURL) {
-        CFRelease(fileURL);
-    }
-    return result;
-}
-
-static inline NSString * _Nullable HJFileMD5String(NSString *_Nullable filePath, NSInteger bufferSize) {
-    if (!filePath) return nil;
-    return (__bridge_transfer NSString *)HJFileMD5CFString((__bridge CFStringRef)filePath, bufferSize);
-}
-
-static inline NSString * _Nullable HJFileCreateId(NSString * _Nullable identifier) {
-    if (identifier == nil || [identifier length] <= 0) return nil;
-    
-    identifier = [identifier stringByAppendingString:[NSString stringWithFormat:@"%ld", (long)[[NSDate date] timeIntervalSince1970]]];
-    identifier = [identifier stringByAppendingString:[NSString stringWithFormat:@"%d",arc4random()%10000]];
-    
-    return HJStringMD5String(identifier);
-}
-
-static inline NSError * _Nullable HJErrorWithUnderlyingError(NSError * _Nullable error, NSError * _Nullable underlyingError) {
-    if (!error) {
-        return underlyingError;
-    }
-    
-    if (!underlyingError || error.userInfo[NSUnderlyingErrorKey]) {
-        return error;
-    }
-    
-    NSMutableDictionary *mutableUserInfo = [error.userInfo mutableCopy];
-    mutableUserInfo[NSUnderlyingErrorKey] = underlyingError;
-    
-    return [[NSError alloc] initWithDomain:error.domain code:error.code userInfo:mutableUserInfo];
-}
+/// 分段读取，不会把整个文件放进内存。文件不能读取时返回 nil。bufferSize <= 0 时使用默认值。
+FOUNDATION_EXPORT NSString * _Nullable HJFileMD5String(NSString * _Nullable filePath, NSInteger bufferSize);
 
 typedef void (^HJUploadProgressBlock)(NSProgress * _Nullable progress);
 typedef void (^HJUploadCompletionBlock)(HJUploadStatus status, HJUploadKey key, id _Nullable callbackInfo, NSError *_Nullable error);
 
-NS_ASSUME_NONNULL_BEGIN
-
+/// 归档时，callbackInfo 不支持安全归档的话会被忽略，error 只保留 domain、code 和描述，进行中的状态变为准备。
+/// 由上传创建。可以修改的属性用在 HJUploadPreprocessBlock 里，上传开始后不要修改。
 @interface HJUploadFileBasic : NSObject <NSSecureCoding, NSCopying>
 /// 文件只有一个fragment
-@property (nonatomic, assign) BOOL isSingle;
+@property (nonatomic, assign, readonly) BOOL isSingle;
 /// 是否加密
-@property (nonatomic, assign) BOOL cryptoEnable;
+@property (nonatomic, assign, readonly) BOOL cryptoEnable;
 /// 原始大小
-@property (nonatomic, assign) unsigned long long size;
+@property (nonatomic, assign, readonly) unsigned long long size;
 /// 加密后大小
-@property (nonatomic, assign) unsigned long long cryptoSize;
+@property (nonatomic, assign, readonly) unsigned long long cryptoSize;
 /// Buffer Size
-@property (nonatomic, assign) unsigned long long bufferSize;
-/// MD5
-@property (nonatomic, strong) NSString *MD5;
-/// 加密后MD5
-@property (nonatomic, strong) NSString *cryptoMD5;
-/// 上传url
-@property (nonatomic, strong) NSString *requestUrl;
+@property (nonatomic, assign, readonly) unsigned long long bufferSize;
+/// 文件块或分片的 MD5，文件不能读取时为 nil。第一次读取这个属性时才计算，会把内容读一遍，大文件不要放在主线程。
+/// HJUploadFileSource 没有。
+@property (atomic, copy, readonly, nullable) NSString *MD5;
+/// 加密后MD5，用 HJUploadInputStream 读完后才有
+@property (atomic, copy, readonly, nullable) NSString *cryptoMD5;
+/// 上传url，库里不使用
+@property (atomic, copy, nullable) NSString *requestUrl;
 /// 状态
-@property (nonatomic, assign) HJUploadStatus status;
-/// 进度
-@property (nonatomic,   copy) HJUploadProgressBlock progress;
-/// 结果
-@property (nonatomic,   copy) HJUploadCompletionBlock completion;
+@property (atomic, assign) HJUploadStatus status;
 /// 回调信息
-@property (nonatomic, strong) id _Nullable callbackInfo;
+@property (atomic, strong, nullable) id callbackInfo;
 /// 错误
-@property (nonatomic, strong) NSError *_Nullable error;
+@property (atomic, strong, nullable) NSError *error;
 
 @end
 

@@ -7,13 +7,23 @@
 //
 
 #import "HJUploadConfig.h"
-#import <objc/runtime.h>
+#import "HJUploadPrivate.h"
 
 @implementation HJUploadConfig
 
-- (void)dealloc {
-    // NSLog(@"HJUpload_Config_dealloc");
-}
+@synthesize fragmentEnable = _fragmentEnable;
+@synthesize fragmentSize = _fragmentSize;
+@synthesize retryEnable = _retryEnable;
+@synthesize retryCount = _retryCount;
+@synthesize retryInterval = _retryInterval;
+@synthesize shouldRetryBlock = _shouldRetryBlock;
+@synthesize allowBackground = _allowBackground;
+@synthesize maxConcurrentCount = _maxConcurrentCount;
+@synthesize maxConcurrentFragmentCount = _maxConcurrentFragmentCount;
+@synthesize formType = _formType;
+@synthesize cryptoEnable = _cryptoEnable;
+@synthesize bufferSize = _bufferSize;
+@synthesize payload = _payload;
 
 - (instancetype)init {
     self = [super init];
@@ -27,6 +37,7 @@
         
         self.allowBackground = NO;
         self.maxConcurrentCount = -1;
+        self.maxConcurrentFragmentCount = 6;
         self.formType = HJUploadFormTypeData;
         
         self.cryptoEnable = NO;
@@ -38,150 +49,59 @@
 }
 
 + (instancetype)defaultConfig {
-    HJUploadConfig *config = [[HJUploadConfig alloc] init];
-    return config;
+    return [[self alloc] init];
 }
 
 #pragma mark - HJUploadConfig
 
-- (BOOL)fragmentEnable {
-    id objc = objc_getAssociatedObject(self, _cmd);
-    if (objc) return [objc boolValue];
-    
-    return NO;
-}
-
 - (unsigned long long)fragmentSize {
-    if (!self.fragmentEnable) return 0;
-    
-    id objc = objc_getAssociatedObject(self, _cmd);
-    if (objc)  return [objc unsignedLongLongValue];
-    
-    return 2*1024*1024;
-}
-
-- (BOOL)retryEnable {
-    id objc = objc_getAssociatedObject(self, _cmd);
-    if (objc) return [objc boolValue];
-    
-    return NO;
+    return self.fragmentEnable ? _fragmentSize : 0;
 }
 
 - (NSUInteger)retryCount {
-    if (!self.retryEnable) return 0;
-    
-    id objc = objc_getAssociatedObject(self, _cmd);
-    if (objc)  return [objc unsignedIntegerValue];
-    
-    return 3;
+    return self.retryEnable ? _retryCount : 0;
 }
 
 - (NSUInteger)retryInterval {
-    if (!self.retryEnable) return 0;
-    
-    id objc = objc_getAssociatedObject(self, _cmd);
-    if (objc)  return [objc unsignedIntegerValue];
-    
-    return 1;
-}
-
-- (BOOL)allowBackground {
-    id objc = objc_getAssociatedObject(self, _cmd);
-    if (objc) return [objc boolValue];
-    
-    return NO;
-}
-
-- (NSInteger)maxConcurrentCount {
-    id objc = objc_getAssociatedObject(self, _cmd);
-    if (objc) return [objc integerValue];
-    
-    return 3;
-}
-
-- (HJUploadFormType)formType {
-    id objc = objc_getAssociatedObject(self, _cmd);
-    if (objc)  return (HJUploadFormType)[objc unsignedIntegerValue];
-    
-    return HJUploadFormTypeData;
-}
-
-- (BOOL)cryptoEnable {
-    id objc = objc_getAssociatedObject(self, _cmd);
-    if (objc) return [objc boolValue];
-    
-    return NO;
-}
-
-- (unsigned long long)bufferSize {
-    id objc = objc_getAssociatedObject(self, _cmd);
-    if (objc) return [objc unsignedLongLongValue];
-    
-    return 8*1024;
+    return self.retryEnable ? _retryInterval : 0;
 }
 
 - (unsigned long long)cryptoDataSize:(unsigned long long)size {
-    if (!self.cryptoEnable) return 0;
-    
-    return size;
+    return self.cryptoEnable ? size : 0;
 }
 
 - (NSData *)cryptoData:(NSData *)data {
-    if (!self.cryptoEnable) return nil;
-    
-    return data;
-}
-
-- (NSMutableDictionary *)payload {
-    return objc_getAssociatedObject(self, _cmd);;
+    return self.cryptoEnable ? data : nil;
 }
 
 @end
 
-@implementation HJUploadConfig (Extension)
+#pragma mark - Internal
 
-- (void)setFragmentEnable:(BOOL)fragmentEnable {
-    objc_setAssociatedObject(self, @selector(fragmentEnable), @(fragmentEnable), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+HJUploadConfig *HJUploadSettingsOfConfig(id<HJUploadConfig> config) {
+    HJUploadConfig *settings = [HJUploadConfig new];
+#define HJ_READ(property) if ([config respondsToSelector:@selector(property)]) settings.property = config.property
+    HJ_READ(fragmentEnable);
+    HJ_READ(fragmentSize);
+    HJ_READ(retryEnable);
+    HJ_READ(retryCount);
+    HJ_READ(retryInterval);
+    HJ_READ(shouldRetryBlock);
+    HJ_READ(allowBackground);
+    HJ_READ(maxConcurrentCount);
+    HJ_READ(maxConcurrentFragmentCount);
+    HJ_READ(formType);
+    HJ_READ(cryptoEnable);
+    HJ_READ(bufferSize);
+#undef HJ_READ
+    settings.payload = nil;     // belongs to the app, and is not used here
+    return settings;
 }
 
-- (void)setFragmentSize:(unsigned long long)fragmentSize {
-    objc_setAssociatedObject(self, @selector(fragmentSize), @(fragmentSize), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+unsigned long long HJUploadCryptoDataSize(id<HJUploadConfig> config, unsigned long long size) {
+    return [config respondsToSelector:@selector(cryptoDataSize:)] ? [config cryptoDataSize:size] : 0;
 }
 
-- (void)setRetryEnable:(BOOL)retryEnable {
-    objc_setAssociatedObject(self, @selector(retryEnable), @(retryEnable), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+NSData *HJUploadCryptoData(id<HJUploadConfig> config, NSData *data) {
+    return [config respondsToSelector:@selector(cryptoData:)] ? [config cryptoData:data] : nil;
 }
-
-- (void)setRetryCount:(NSUInteger)retryCount {
-    objc_setAssociatedObject(self, @selector(retryCount), @(retryCount), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-- (void)setRetryInterval:(NSUInteger)retryInterval {
-    objc_setAssociatedObject(self, @selector(retryInterval), @(retryInterval), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-- (void)setAllowBackground:(BOOL)allowBackground {
-    objc_setAssociatedObject(self, @selector(allowBackground), @(allowBackground), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-- (void)setMaxConcurrentCount:(NSInteger)maxConcurrentCount {
-    objc_setAssociatedObject(self, @selector(maxConcurrentCount), @(maxConcurrentCount), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-- (void)setFormType:(HJUploadFormType)formType {
-    objc_setAssociatedObject(self, @selector(formType), @(formType), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-- (void)setCryptoEnable:(BOOL)cryptoEnable {
-    objc_setAssociatedObject(self, @selector(cryptoEnable), @(cryptoEnable), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-- (void)setBufferSize:(unsigned long long)bufferSize {
-    objc_setAssociatedObject(self, @selector(bufferSize), @(bufferSize), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-- (void)setPayload:(NSMutableDictionary *)payload {
-    objc_setAssociatedObject(self, @selector(payload), payload, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-@end

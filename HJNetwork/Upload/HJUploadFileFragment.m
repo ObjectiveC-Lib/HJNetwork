@@ -7,94 +7,52 @@
 //
 
 #import "HJUploadFileFragment.h"
-#import "HJUploadFileBlock.h"
-#import "HJFileManager.h"
-
-@interface HJUploadFileFragment ()
-@property (nonatomic, strong) NSData *fileData;
-@property (nonatomic, strong) NSFileHandle *fileHandle;
-@end
+#if __has_include(<HJNetwork/HJNetworkUtility.h>)
+#import <HJNetwork/HJNetworkUtility.h>
+#else
+#import "HJNetworkUtility.h"
+#endif
+#import "HJUploadPrivate.h"
 
 @implementation HJUploadFileFragment
-@synthesize MD5 = _MD5;
-@synthesize cryptoMD5 = _cryptoMD5;
 
-- (void)dealloc {
-    // NSLog(@"HJUpload_FileFragment_dealloc");
-    if (_fileHandle) {
-        if (@available(iOS 13.0, *)) {
-            NSError *error = nil;
-            [_fileHandle closeAndReturnError:&error];
-            if (error) {
-                // NSLog(@"HJUploadSource_closeFile_error = %@", error);
-            }
-        } else {
-            [_fileHandle closeFile];
-        }
-        _fileHandle = nil;
-    }
-}
-
-/// 获取片Data
 - (NSData *)fetchData {
-    if (!_fileData) {
-        _fileData = [self fetchData:self.size offset:0];
-        if (!self.isSingle) {
-            _MD5 = HJDataMD5String(_fileData);
-        }
-    }
-    return _fileData;
+    NSData *data = [self fetchData:(NSUInteger)self.size offset:0];
+    return data.length == self.size ? data : nil;
 }
 
+/// The file is open only here: an app can have few open files, and a file can have many fragments
 - (NSData *)fetchData:(NSUInteger)length offset:(unsigned long long)offset {
-    NSData *data = nil;
-    if (@available(iOS 13.0, *)) {
-        NSError *error = nil;
-        [self.fileHandle seekToOffset:self.offset+offset error:&error];
-        if (!error) {
-            data = [self.fileHandle readDataUpToLength:length error:&error];
-        }
-        if (error) {
-            // NSLog(@"HJUploadSource_fetchData_error = %@", error);
-            [self.fileHandle closeAndReturnError:&error];
-            // NSLog(@"HJUploadSource_fetchData_error = %@", error);
-        }
-    } else {
-        [self.fileHandle seekToFileOffset:self.offset+offset];
-        data = [self.fileHandle readDataOfLength:length];
-    }
+    NSString *path = self.block.absolutePath;
+    NSFileHandle *file = path ? [NSFileHandle fileHandleForReadingAtPath:path] : nil;
+    if (![file seekToOffset:self.offset + offset error:NULL]) return nil;
+    NSData *data = [file readDataUpToLength:length error:NULL];
+    [file closeAndReturnError:NULL];
     return data;
 }
 
 - (NSData *)cryptoData:(NSData *)data {
-    return [self.block.config cryptoData:data];
+    return HJUploadCryptoData(self.block.config, data);
 }
 
 - (NSString *)MD5 {
-    if (!_MD5) {
+    NSString *md5 = self.knownMD5;
+    if (!md5) {
         if (self.isSingle) {
-            _MD5 = self.block.MD5;
+            md5 = self.block.MD5;
         } else {
-            if (self.block.config.formType == HJUploadFormTypeData) {
-                [self fetchData];
-            } else {
-                NSData *data = [self fetchData:self.size offset:0];
-                _MD5 = HJDataMD5String(data);
+            @autoreleasepool {
+                md5 = HJNetworkMD5Data([self fetchData]);
             }
         }
+        self.knownMD5 = md5;
     }
-    return _MD5;
-}
-
-- (NSFileHandle *)fileHandle {
-    if (!_fileHandle) {
-        NSString *absolutePath = self.block.absolutePath;
-        _fileHandle = [NSFileHandle fileHandleForReadingAtPath:absolutePath];
-    }
-    return _fileHandle;
+    return md5;
 }
 
 #pragma mark - NSSecureCoding
+
+// The block sets itself when it is decoded or copied
 
 + (BOOL)supportsSecureCoding {
     return YES;
@@ -105,7 +63,6 @@
         self.fragmentId = [coder decodeObjectOfClass:[NSString class] forKey:NSStringFromSelector(@selector(fragmentId))];
         self.index = [[coder decodeObjectOfClass:[NSNumber class] forKey:NSStringFromSelector(@selector(index))] unsignedIntegerValue];
         self.offset = [[coder decodeObjectOfClass:[NSNumber class] forKey:NSStringFromSelector(@selector(offset))] unsignedLongLongValue];
-        self.block = [coder decodeObjectOfClass:[HJUploadFileBlock class] forKey:NSStringFromSelector(@selector(block))];
     }
     return self;
 }
@@ -115,7 +72,6 @@
     [coder encodeObject:self.fragmentId forKey:NSStringFromSelector(@selector(fragmentId))];
     [coder encodeObject:[NSNumber numberWithUnsignedInteger:self.index] forKey:NSStringFromSelector(@selector(index))];
     [coder encodeObject:[NSNumber numberWithUnsignedLongLong:self.offset] forKey:NSStringFromSelector(@selector(offset))];
-    [coder encodeObject:self.block forKey:NSStringFromSelector(@selector(block))];
 }
 
 #pragma mark - NSCopying
@@ -125,7 +81,6 @@
     fragment.fragmentId = self.fragmentId;
     fragment.index = self.index;
     fragment.offset = self.offset;
-    fragment.block = self.block;
     return fragment;
 }
 

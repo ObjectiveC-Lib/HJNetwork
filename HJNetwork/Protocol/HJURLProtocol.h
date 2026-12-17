@@ -24,22 +24,28 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)registerProtocol;
 + (void)unregisterProtocol;
 
-+ (NSURLSessionConfiguration *)sessionConfiguration;
+/// These values are shared by all subclasses.
+/// A copy, changes have no effect until it is set.
++ (nullable NSURLSessionConfiguration *)sessionConfiguration;
++ (nullable NSDictionary<NSString *, NSString *> *)requestHeaderField;
 
-+ (void)setDelegate:(id<HJURLProtocolDelegate>)newValue;
-+ (void)setSessionConfiguration:(NSURLSessionConfiguration *)config;
-+ (void)setRequestHeaderField:(NSDictionary *)field;
+/// Retained. nil, the default: the settings of HJProtocolManager apply, once it is in use. With a delegate they do not.
++ (void)setDelegate:(nullable id<HJURLProtocolDelegate>)newValue;
+/// Copied, and used for the requests that start after this call; nil for the default configuration.
++ (void)setSessionConfiguration:(nullable NSURLSessionConfiguration *)config;
++ (void)setRequestHeaderField:(nullable NSDictionary<NSString *, NSString *> *)field;
 
 + (void)registerCustomScheme:(NSString *)scheme selector:(SEL)selector;
 + (void)unregisterCustomScheme:(NSString *)scheme;
 
-///< The current authentication challenge; it's only safe to access this from the main thread.
-@property (atomic, strong, readonly) NSURLAuthenticationChallenge *pendingChallenge;
+///< The current authentication challenge; nil if there is none.
+@property (atomic, strong, readonly, nullable) NSURLAuthenticationChallenge *pendingChallenge;
 
-///< Call this method to resolve an authentication challeng.  This must be called on the main thread.
+///< Call this method, or the completionHandler of the delegate method, to resolve an authentication challenge.
+///< Any thread; only the first answer counts, and none after the load was stopped.
 - (void)resolveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge
                            disposition:(NSURLSessionAuthChallengeDisposition)disposition
-                            credential:(NSURLCredential *)credential;
+                            credential:(nullable NSURLCredential *)credential;
 
 @end
 
@@ -47,21 +53,23 @@ NS_ASSUME_NONNULL_BEGIN
 @protocol HJURLProtocolDelegate <NSObject>
 
 @optional
+/// Return YES to get the challenge with the next method. Otherwise the system decides.
 - (BOOL)HJURLProtocol:(HJURLProtocol *)protocol canAuthenticateAgainstProtectionSpace:(NSURLProtectionSpace *)protectionSpace;
 - (void)HJURLProtocol:(HJURLProtocol *)protocol didCancelChallenge:(NSURLAuthenticationChallenge *)challenge;
 - (void)HJURLProtocol:(HJURLProtocol *)protocol
               session:(NSURLSession *)session
                  task:(NSURLSessionTask *)task
   didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
-    completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition disposition, NSURLCredential *credential))completionHandler;
+    completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition disposition, NSURLCredential *_Nullable credential))completionHandler;
 
-- (HJDNSNode *_Nullable)HJURLProtocol:(HJURLProtocol *)protocol generateDNSNodeWithOriginalURL:(NSURL *)originalURL;
+/// `protocol` is nil, the URL is replaced before there is an instance.
+- (HJDNSNode *_Nullable)HJURLProtocol:(nullable HJURLProtocol *)protocol generateDNSNodeWithOriginalURL:(NSURL *)originalURL;
 - (void)HJURLProtocol:(HJURLProtocol *)protocol
               session:(NSURLSession *)session
                  task:(NSURLSessionTask *)task
-didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics API_AVAILABLE(macosx(10.12), ios(10.0), watchos(3.0), tvos(10.0));
+didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics;
 
-- (void)HJURLProtocol:(HJURLProtocol *)protocol logWithFormat:(NSString *)format arguments:(va_list)arguments;
+- (void)HJURLProtocol:(nullable HJURLProtocol *)protocol logWithFormat:(NSString *)format arguments:(va_list)arguments;
 @end
 
 NS_ASSUME_NONNULL_END

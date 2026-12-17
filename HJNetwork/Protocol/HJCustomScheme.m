@@ -17,7 +17,7 @@
 
 @interface HJCustomScheme () {
     pthread_mutex_t _lock;
-    NSMutableDictionary *_dict;
+    NSMutableDictionary<NSString *, HJSchemeItem *> *_dict;
 }
 @end
 
@@ -27,9 +27,9 @@
     pthread_mutex_destroy(&_lock);
 }
 
-+ (instancetype)sharedInstance {
++ (instancetype)sharedScheme {
+    static id instance = nil;
     static dispatch_once_t once;
-    static id instance;
     dispatch_once(&once, ^{
         instance = [[self alloc] init];
     });
@@ -45,88 +45,62 @@
     return self;
 }
 
-- (NSString *)getAvilableScheme:(NSString *)urlString {
-    NSString *avilableScheme = nil;
-    if ([urlString hasPrefix:@"http"]) {
-        avilableScheme = [[[NSURL URLWithString:urlString] host] lowercaseString];
-    } else {
-        avilableScheme = [[[NSURL URLWithString:urlString] scheme] lowercaseString];
-    }
-    if (!avilableScheme) {
-        avilableScheme = urlString;
-    }
-    return avilableScheme;
+/// The host for http and https, the scheme for everything else; nil if this is not usable
+- (nullable NSString *)keyForURLString:(NSString *)urlString {
+    if (![urlString isKindOfClass:[NSString class]] || urlString.length == 0) return nil;
+    
+    NSURL *url = [NSURL URLWithString:urlString];
+    NSString *scheme = url.scheme.lowercaseString;
+    BOOL isHTTP = [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
+    return ((isHTTP ? url.host : scheme) ?: urlString).lowercaseString;
 }
 
 - (void)registerScheme:(NSString *)urlString selector:(SEL)selector {
-    if (!urlString || !selector) return;
-    if (urlString.length <= 0) return;
-    if (![urlString isKindOfClass:[NSString class]]) return;
-    
-    NSString *scheme = [self getAvilableScheme:urlString];
+    NSString *key = [self keyForURLString:urlString];
+    if (!key || !selector) return;
     
     HJSchemeItem *item = [[HJSchemeItem alloc] init];
-    item.scheme = scheme;
+    item.scheme = key;
     item.selector = selector;
     
     Lock();
-    [_dict setObject:item forKey:scheme];
+    _dict[key] = item;
     Unlock();
 }
 
 - (void)unregisterScheme:(NSString *)urlString {
-    if (!urlString) return;
-    if (urlString.length <= 0) return;
-    if (![urlString isKindOfClass:[NSString class]]) return;
-    
-    NSString *scheme = [self getAvilableScheme:urlString];
+    NSString *key = [self keyForURLString:urlString];
+    if (!key) return;
     
     Lock();
-    if (![_dict.allKeys containsObject:scheme]) return;
-    [_dict removeObjectForKey:scheme];
+    [_dict removeObjectForKey:key];
     Unlock();
-}
-
-- (BOOL)containsScheme:(NSString *)urlString {
-    if (!urlString) return NO;
-    if (urlString.length <= 0) return NO;
-    if (![urlString isKindOfClass:[NSString class]]) return NO;
-    
-    NSString *scheme = [self getAvilableScheme:urlString];
-    
-    Lock();
-    BOOL contains = ([_dict.allKeys containsObject:scheme]);
-    Unlock();
-    return contains;
 }
 
 - (HJSchemeItem *)objectSchemeForKey:(NSString *)urlString {
-    if (!urlString) return NO;
-    if (urlString.length <= 0) return NO;
-    if (![urlString isKindOfClass:[NSString class]]) return NO;
-    
-    NSString *scheme = [self getAvilableScheme:urlString];
+    NSString *key = [self keyForURLString:urlString];
+    if (!key) return nil;
     
     Lock();
-    HJSchemeItem *item = ([_dict.allKeys containsObject:scheme])?[_dict objectForKey:scheme]:nil;
+    HJSchemeItem *item = _dict[key];
     Unlock();
     return item;
 }
 
 + (void)registerScheme:(NSString *)urlString selector:(SEL)selector {
-    [[HJCustomScheme sharedInstance] registerScheme:urlString selector:selector];
+    [[HJCustomScheme sharedScheme] registerScheme:urlString selector:selector];
 }
 
 + (void)unregisterScheme:(NSString *)urlString {
-    [[HJCustomScheme sharedInstance] unregisterScheme:urlString];
+    [[HJCustomScheme sharedScheme] unregisterScheme:urlString];
 }
 
 + (BOOL)containsScheme:(NSString *)urlString {
-    return [[HJCustomScheme sharedInstance] containsScheme:urlString];
+    return [[HJCustomScheme sharedScheme] objectSchemeForKey:urlString] != nil;
 }
 
 + (HJSchemeItem *)objectSchemeForKey:(NSString *)urlString {
-    return [[HJCustomScheme sharedInstance] objectSchemeForKey:urlString];
+    return [[HJCustomScheme sharedScheme] objectSchemeForKey:urlString];
 }
 
 @end

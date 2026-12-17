@@ -27,12 +27,23 @@ typedef void (^HJChainCallback)(HJChainRequest *chainRequest, HJCoreRequest *cor
 
 @property (nonatomic,   weak, nullable) id<HJChainRequestDelegate> delegate;
 @property (nonatomic, strong, nullable) NSMutableArray<id<HJRequestAccessory>> *requestAccessories;
-@property (nonatomic, strong, nullable, readonly) NSArray<HJCoreRequest *> *requestArray;
+///  The requests of the current run, or of the last one until new ones are added and started
+@property (nonatomic, copy, readonly) NSArray<HJCoreRequest *> *requestArray;
+///  Why the chain failed: `NSURLErrorCancelled` after `stop`, otherwise the error of the failed request.
+@property (nonatomic, strong, readonly, nullable) NSError *error;
 
 - (void)addAccessory:(id<HJRequestAccessory>)accessory;
 - (void)addRequest:(HJCoreRequest *)request callback:(nullable HJChainCallback)callback;
 
+///  Runs the requests one after the other, up to the first one that fails.
+///  A callback can add further requests. An empty chain finishes successfully. The chain is kept while it runs.
+///
+///  Each request runs once. After the chain has ended, `start` runs the requests added since; without any it reports the
+///  last result again. To repeat the requests, make a new chain.
 - (void)start;
+///  Removes the requests and cancels the current one. The accessories are told right away, if the chain was running. Then
+///  `chainRequestFailed:failedCoreRequest:` is called once, with `NSURLErrorCancelled` as `error` and the request the chain
+///  had reached; not if the chain is started again before. New requests can be added and started afterwards.
 - (void)stop;
 
 @end

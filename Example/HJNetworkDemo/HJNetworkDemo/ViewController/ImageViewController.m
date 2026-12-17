@@ -7,34 +7,55 @@
 
 #import "ImageViewController.h"
 #import <SDWebImage/SDWebImage.h>
-
-
-@interface ImageViewController ()
-@property (nonatomic, strong) UIImageView *imageView;
-@end
+#import "DMDemoServer.h"
+#import "UIImageView+DM.h"
 
 @implementation ImageViewController
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor clearColor];
+    self.title = @"图片";
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
     
-    [self.view addSubview:self.imageView];
-    NSURL *url = [NSURL URLWithString:@"https://seopic.699pic.com/photo/50008/9194.jpg_wh1200.jpg"];
-    [self.imageView sd_setImageWithURL:url
-                             completed:^(UIImage * _Nullable image, NSError * _Nullable error, SDImageCacheType cacheType, NSURL * _Nullable imageURL) {
-        NSLog(@"image = %@", image);
-        NSLog(@"error = %@", error);
-        NSLog(@"imageURL = %@", imageURL.absoluteString);
+    NSURL *url = [NSURL URLWithString:[DMDemoServer urlWithPath:@"image"]];
+    UILabel *status = [self labelWithText:@""];
+    
+    UIImageView *imageView = [UIImageView new];
+    [imageView sd_setImageWithURL:url completed:^(UIImage *image, NSError *error, SDImageCacheType cacheType, NSURL *imageURL) {
+        status.text = [status.text stringByAppendingFormat:@"SDWebImage：%@\n", error.localizedDescription ?: @"成功"];
     }];
+    UIImageView *storeImageView = [UIImageView new];
+    [storeImageView dm_setImageWithURL:url completed:^(UIImage *image, NSError *error, SDImageCacheType cacheType, NSURL *imageURL) {
+        status.text = [status.text stringByAppendingFormat:@"HJCache：%@\n", error.localizedDescription ?: @"成功"];
+    }];
+    
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self labelWithText:@"SDWebImage，用 HJProtocolManager 的 session 下载"], imageView,
+        [self labelWithText:@"DMSDWebImageManager，用 HJCache 缓存"], storeImageView, status,
+    ]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.alignment = UIStackViewAlignmentCenter;
+    stack.spacing = 12;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:stack];
+    UILayoutGuide *guide = self.view.safeAreaLayoutGuide;
+    NSMutableArray *constraints = [@[[stack.topAnchor constraintEqualToAnchor:guide.topAnchor constant:20],
+                                     [stack.leadingAnchor constraintEqualToAnchor:guide.leadingAnchor constant:20],
+                                     [stack.trailingAnchor constraintEqualToAnchor:guide.trailingAnchor constant:-20]] mutableCopy];
+    for (UIImageView *view in @[imageView, storeImageView]) {
+        view.contentMode = UIViewContentModeScaleAspectFit;
+        [constraints addObject:[view.heightAnchor constraintEqualToConstant:160]];
+        [constraints addObject:[view.widthAnchor constraintEqualToConstant:240]];
+    }
+    [NSLayoutConstraint activateConstraints:constraints];
 }
 
-- (UIImageView *)imageView {
-    if (!_imageView) {
-        _imageView = [[UIImageView alloc] initWithFrame:CGRectMake(100, 100, 100, 100)];
-        _imageView.backgroundColor = [UIColor blueColor];
-    }
-    return _imageView;
+- (UILabel *)labelWithText:(NSString *)text {
+    UILabel *label = [UILabel new];
+    label.text = text;
+    label.numberOfLines = 0;
+    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    return label;
 }
 
 @end

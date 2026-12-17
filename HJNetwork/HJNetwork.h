@@ -14,12 +14,6 @@
 FOUNDATION_EXPORT double HJNetworkVersionNumber;
 FOUNDATION_EXPORT const unsigned char HJNetworkVersionString[];
 
-#if __has_include(<HJNetwork/AFURLConnection.h>)
-#import <HJNetwork/AFURLConnection.h>
-#elif __has_include("AFURLConnection.h")
-#import "AFURLConnection.h"
-#endif
-
 #if __has_include(<HJNetwork/HJNetworkCache.h>)
 #import <HJNetwork/HJNetworkCache.h>
 #elif __has_include("HJNetworkCache.h")
@@ -72,6 +66,12 @@ FOUNDATION_EXPORT const unsigned char HJNetworkVersionString[];
 #import <HJNetwork/HJUpload.h>
 #elif __has_include("HJUpload.h")
 #import "HJUpload.h"
+#endif
+
+#if __has_include(<HJNetwork/WKWebView+CustomScheme.h>)
+#import <HJNetwork/WKWebView+CustomScheme.h>
+#elif __has_include("WKWebView+CustomScheme.h")
+#import "WKWebView+CustomScheme.h"
 #endif
 
 #endif /* _HJNetwork_ */

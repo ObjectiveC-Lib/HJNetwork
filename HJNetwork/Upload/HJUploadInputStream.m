@@ -1,5 +1,5 @@
 //
-//  HJUploadInputStream.h
+//  HJUploadInputStream.m
 //  HJNetwork
 //
 //  Created by navy on 2022/9/7.
@@ -7,40 +7,37 @@
 //
 
 #import "HJUploadInputStream.h"
-#import <CommonCrypto/CommonDigest.h>
-#import "HJUploadFileFragment.h"
-#import "HJUploadFileBlock.h"
+#import "HJUploadPrivate.h"
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations" // MD5, for comparing files with the server, not for security
 
 @interface NSStream ()
 @property (readwrite) NSStreamStatus streamStatus;
 @property (readwrite, copy) NSError *streamError;
 @end
 
-@interface HJUploadInputStream () <NSStreamDelegate> {
-}
-@property (nonatomic, assign) unsigned long long offset;
-@property (nonatomic, strong) NSData *overflowData;
-@end
-
 @implementation HJUploadInputStream {
-    CC_MD5_CTX _MD5_CTX;
-    HJUploadFileFragment * __weak _fragment;
+    CC_MD5_CTX _MD5Context;
+    HJUploadFileFragment *_fragment;
+    HJUploadFileBlock *_block;      ///< The fragment does not keep it
+    id<HJUploadConfig> _config;
+    
+    NSFileHandle *_file;
+    unsigned long long _offset;     ///< Read from the file
+    NSData *_rest;                  ///< Read from the file, but not asked for yet
+    NSUInteger _restOffset;
 }
-#if (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 80000) || (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 1100)
 @synthesize delegate;
-#endif
 @synthesize streamStatus;
 @synthesize streamError;
-
-- (void)dealloc {
-    // NSLog(@"HJUpload_InputStream_dealloc");
-}
 
 - (instancetype)initWithFragment:(nullable HJUploadFileFragment *)fragment {
     self = [super init];
     if (self) {
         _fragment = fragment;
-        self.delegate = self;
+        _block = fragment.block;
+        _config = _block.config;
     }
     return self;
 }
@@ -48,33 +45,36 @@
 #pragma mark - NSStream
 
 - (void)open {
-    if (self.streamStatus != NSStreamStatusOpen) {
-        self.offset = 0;
-        CC_MD5_Init(&_MD5_CTX);
+    if (self.streamStatus == NSStreamStatusOpen) return;
+    
+    _offset = 0;
+    _rest = nil;
+    _restOffset = 0;
+    self.streamError = nil;
+    CC_MD5_Init(&_MD5Context);
+    
+    NSError *error = nil;
+    NSURL *url = _block.absolutePathURL;
+    _file = url ? [NSFileHandle fileHandleForReadingFromURL:url error:&error] : nil;
+    if ([_file seekToOffset:_fragment.offset error:&error]) {
+        self.streamStatus = NSStreamStatusOpen;
+    } else {
+        [self failWithError:error];
     }
-    self.streamStatus = NSStreamStatusOpen;
 }
 
 - (void)close {
     if (self.streamStatus == NSStreamStatusAtEnd) {
-        unsigned char digest[CC_MD5_DIGEST_LENGTH];
-        CC_MD5_Final(digest, &_MD5_CTX);
-        char hash[2 * sizeof(digest) + 1];
-        for (size_t i = 0; i < sizeof(digest); ++i) {
-            snprintf(hash + (2 * i), 3, "%02x", (int)(digest[i]));
-        }
-        CFStringRef md5HashResult = CFStringCreateWithCString(kCFAllocatorDefault, (const char *)hash, kCFStringEncodingUTF8);
-        NSString *md5 = (__bridge_transfer NSString *)md5HashResult;
+        NSString *md5 = HJUploadFinalMD5String(&_MD5Context);
         if (_fragment.cryptoEnable) {
-            _fragment.cryptoMD5 = md5;
-            if (_fragment.isSingle) {
-                _fragment.block.cryptoMD5 = md5;
-            }
+            _fragment.knownCryptoMD5 = md5;
         } else {
-            _fragment.MD5 = md5;
+            _fragment.knownMD5 = md5;
         }
-        md5HashResult = NULL;
     }
+    [_file closeAndReturnError:NULL];
+    _file = nil;
+    _rest = nil;
     self.streamStatus = NSStreamStatusClosed;
 }
 
@@ -94,68 +94,59 @@
 
 #pragma mark - NSInputStream
 
-//- (NSInteger)read:(uint8_t *)buffer maxLength:(NSUInteger)len {
-//    if (self.offset >= _fragment.size) {
-//        self.streamStatus = NSStreamStatusAtEnd;
-//        return 0;
-//    }
-//    
-//    NSInteger read = 0;
-//    NSInteger readRemaining = len;
-//    while ((readRemaining > 0) && (self.offset < _fragment.size)) {
-//        NSInteger dataRemaining = (_fragment.size - self.offset);
-//        NSInteger dataFetch = MIN(readRemaining, dataRemaining);
-//        NSData *data = [_fragment fetchData:dataFetch offset:self.offset];
-//        NSInteger dataLength = data.length;
-//        if (!data || dataLength <= 0) return -1;
-//        self.offset += data.length;
-//        
-//        CC_MD5_Update(&_MD5_CTX, data.bytes, (CC_LONG)data.length);
-//        NSRange range = NSMakeRange(0, dataLength);
-//        [data getBytes:(buffer + read) range:range];
-//        read += dataLength;
-//        readRemaining -= dataLength;
-//    }
-//    return read;
-//}
-
-- (NSInteger)read:(uint8_t *)buffer maxLength:(NSUInteger)len {
-    if (!self.overflowData && self.offset >= _fragment.size) {
-        self.streamStatus = NSStreamStatusAtEnd;
-        return 0;
-    }
+- (NSInteger)read:(uint8_t *)buffer maxLength:(NSUInteger)length {
+    if (self.streamStatus == NSStreamStatusAtEnd) return 0;
+    if (self.streamStatus != NSStreamStatusOpen) return -1;
     
-    NSMutableData *cryptoData = [NSMutableData new];
-    if (self.overflowData) {
-        [cryptoData appendData:self.overflowData];
-        self.overflowData = nil;
-    }
-    
-    NSInteger readRemaining = len;
-    while ((cryptoData.length < readRemaining) && (self.offset < _fragment.size)) {
-        NSInteger dataRemaining = (_fragment.size - self.offset);
-        NSInteger dataFetch = MIN(_fragment.bufferSize, dataRemaining);
-        NSData *data = [_fragment fetchData:dataFetch offset:self.offset];
-        NSInteger dataLength = data.length;
-        if (!data || dataLength <= 0) return -1;
-        self.offset += data.length;
-        if (_fragment.cryptoEnable) {
-            data = [_fragment cryptoData:data];
+    NSUInteger count = 0;
+    while (count < length) {
+        if (_restOffset >= _rest.length) {
+            if (_offset >= _fragment.size) break;
+            @autoreleasepool {
+                if (![self readPiece]) return -1;
+            }
         }
-        [cryptoData appendData:data];
+        NSUInteger part = MIN(length - count, _rest.length - _restOffset);
+        [_rest getBytes:buffer + count range:NSMakeRange(_restOffset, part)];
+        _restOffset += part;
+        count += part;
     }
+    if (count == 0 && length > 0) self.streamStatus = NSStreamStatusAtEnd;
+    CC_MD5_Update(&_MD5Context, buffer, (CC_LONG)count);
+    return (NSInteger)count;
+}
+
+/// Reads and encrypts pieces of bufferSize, like cryptoDataSize: expects it
+- (BOOL)readPiece {
+    unsigned long long size = _fragment.bufferSize > 0 ? _fragment.bufferSize : 8 * 1024;
+    size = MIN(size, _fragment.size - _offset);
     
-    NSInteger cryptoLength = cryptoData.length;
-    NSInteger copyLength = MIN(readRemaining, cryptoLength);
-    NSData *copyData = [cryptoData subdataWithRange:NSMakeRange(0, copyLength)];
-    [copyData getBytes:buffer range:NSMakeRange(0, copyData.length)];
-    copyLength = copyData.length;
-    CC_MD5_Update(&_MD5_CTX, copyData.bytes, (CC_LONG)copyLength);
-    if (copyLength < cryptoLength) {
-        self.overflowData = [cryptoData subdataWithRange:NSMakeRange(copyLength, cryptoLength - copyLength)];
+    NSError *error = nil;
+    NSData *data = [_file readDataUpToLength:(NSUInteger)size error:&error];
+    if (data.length != size) {
+        // Not less than announced: the request would wait for the rest
+        [self failWithError:error];
+        return NO;
     }
+    _offset += size;
     
-    return copyLength;
+    if (_fragment.cryptoEnable) {
+        data = HJUploadCryptoData(_config, data);
+        if (data.length == 0) {
+            [self failWithError:nil];
+            return NO;
+        }
+    }
+    _rest = data;
+    _restOffset = 0;
+    return YES;
+}
+
+- (void)failWithError:(NSError *)error {
+    self.streamError = error ?: [NSError errorWithDomain:NSCocoaErrorDomain
+                                                    code:NSFileReadUnknownError
+                                                userInfo:@{ NSFilePathErrorKey: _block.absolutePath ?: @"" }];
+    self.streamStatus = NSStreamStatusError;
 }
 
 - (BOOL)getBuffer:(uint8_t * _Nullable * _Nonnull)buffer length:(NSUInteger *)len {
@@ -163,14 +154,11 @@
 }
 
 - (BOOL)hasBytesAvailable {
-    if (self.offset < _fragment.size) return YES;
-    return NO;
-}
-
-#pragma mark - NSStreamDelegate
-
-- (void)stream:(NSStream *)theStream handleEvent:(NSStreamEvent)streamEvent {
-    [self stream:self handleEvent:streamEvent];
+    // Also after the last byte: the end is found only by another read. Without that, a request whose HTTPBodyStream
+    // this is would never end.
+    return self.streamStatus == NSStreamStatusOpen;
 }
 
 @end
+
+#pragma clang diagnostic pop

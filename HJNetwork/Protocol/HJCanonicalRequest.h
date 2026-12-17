@@ -6,6 +6,8 @@
 //  Copyright © 2022 HJNetwork. All rights reserved.
 //
 
+/// Internal, not a public header.
+
 #import <Foundation/Foundation.h>
 
 /*! Returns a canonical form of the supplied request.

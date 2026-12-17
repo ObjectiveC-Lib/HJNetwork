@@ -9,19 +9,28 @@
 #import "HJCoreRequest.h"
 #import "HJNetworkAgent.h"
 #import "HJNetworkPrivate.h"
+#import <os/lock.h>
 
-NSString *const HJRequestValidationErrorDomain = @"com.hj.request.validation";
+NSErrorDomain const HJRequestValidationErrorDomain = @"com.hj.request.validation";
 
 @interface HJCoreRequest ()
-@property (nonatomic, strong, readwrite) NSURLSessionTask *requestTask;
+@property (atomic, strong, readwrite) NSURLSessionTask *requestTask;
 @property (nonatomic, strong, readwrite) NSData *responseData;
 @property (nonatomic, strong, readwrite) id responseJSONObject;
 @property (nonatomic, strong, readwrite) id responseObject;
 @property (nonatomic, strong, readwrite) NSString *responseString;
 @property (nonatomic, strong, readwrite) NSError *error;
+@property (atomic, strong, readwrite) id currentRun;
+@property (nonatomic, strong) id startedRun;
+@property (atomic, weak) HJNetworkAgent *runningAgent;
+@property (atomic, assign) BOOL stopped;
+@property (atomic, copy) void (^groupCompletionBlock)(__kindof HJCoreRequest *request, BOOL succeed);
 @end
 
-@implementation HJCoreRequest
+@implementation HJCoreRequest {
+    /// Changes of the run: started again on one thread while another one has just made the task. Zero is unlocked.
+    os_unfair_lock _runLock;
+}
 
 #pragma mark - Request and Response Information
 
@@ -50,17 +59,15 @@ NSString *const HJRequestValidationErrorDomain = @"com.hj.request.validation";
 }
 
 - (BOOL)isCancelled {
-    if (!self.requestTask) {
-        return NO;
-    }
-    return self.requestTask.state == NSURLSessionTaskStateCanceling;
+    NSURLSessionTask *task = self.requestTask;
+    if (task) return task.state == NSURLSessionTaskStateCanceling;
+    return self.currentRun != nil && self.stopped;  // the cache is read
 }
 
 - (BOOL)isExecuting {
-    if (!self.requestTask) {
-        return NO;
-    }
-    return self.requestTask.state == NSURLSessionTaskStateRunning;
+    NSURLSessionTask *task = self.requestTask;
+    if (task) return task.state == NSURLSessionTaskStateRunning;
+    return self.currentRun != nil && !self.stopped;  // the cache is read
 }
 
 #pragma mark - Request Configuration
@@ -88,16 +95,96 @@ NSString *const HJRequestValidationErrorDomain = @"com.hj.request.validation";
 #pragma mark - Request Action
 
 - (void)start {
-    [self toggleAccessoriesWillStartCallBack];
-    [[HJNetworkAgent sharedAgent] addRequest:self];
+    id run = [NSObject new];
+    [self beginRun:run];
+    HJNotifyAccessories(self.requestAccessories, @selector(requestWillStart:), self);
+    if (self.currentRun != run) return;  // started again by an accessory
+    self.startedRun = run;
+    [self.networkAgent addRequest:self];
 }
 
 - (void)stop {
-    [self toggleAccessoriesWillStopCallBack];
+    // Nothing to tell when the request has ended or is already being stopped
+    os_unfair_lock_lock(&_runLock);
+    BOOL running = self.currentRun != nil && !self.stopped;
+    if (running) self.stopped = YES;
+    os_unfair_lock_unlock(&_runLock);
+    if (running) {
+        HJNotifyAccessories(self.requestAccessories, @selector(requestWillStop:), self);
+    }
     self.loadMore = NO;
     self.delegate = nil;
-    [[HJNetworkAgent sharedAgent] cancelRequest:self];
-    [self toggleAccessoriesDidStopCallBack];
+    [self.runningAgent cancelRequest:self];
+    if (running) HJNotifyAccessories(self.requestAccessories, @selector(requestDidStop:), self);
+}
+
+- (void)beginRun:(id)run {
+    os_unfair_lock_lock(&_runLock);
+    self.requestTask = nil;
+    self.currentRun = run;
+    self.stopped = NO;
+    os_unfair_lock_unlock(&_runLock);
+}
+
+- (BOOL)continueRun:(id)run withTask:(NSURLSessionTask *)task {
+    os_unfair_lock_lock(&_runLock);
+    BOOL current = self.currentRun == run;
+    if (current) {
+        self.requestTask = task;
+        self.currentRun = task;
+    }
+    os_unfair_lock_unlock(&_runLock);
+    return current;
+}
+
+- (BOOL)performWhileRunning:(id)run block:(dispatch_block_t)block {
+    os_unfair_lock_lock(&_runLock);
+    BOOL current = self.currentRun == run && !self.stopped;
+    if (current) block();
+    os_unfair_lock_unlock(&_runLock);
+    return current;
+}
+
+- (void)finishRun:(id)run succeed:(BOOL)succeed {
+    NSAssert(NSThread.isMainThread, @"callbacks belong on the main queue");
+    os_unfair_lock_lock(&_runLock);
+    BOOL current = self.currentRun == run;
+    if (current) self.currentRun = nil;
+    os_unfair_lock_unlock(&_runLock);
+    if (!current) return;
+    
+    BOOL stopped = self.stopped;
+    if (stopped && succeed) {
+        // The answer was there already, but nobody wants it any more
+        succeed = NO;
+        self.error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil];
+    }
+    
+    if (!stopped) HJNotifyAccessories(self.requestAccessories, @selector(requestWillStop:), self);
+    if (succeed) {
+        [self requestCompleteFilter];
+    } else {
+        [self requestFailedFilter];
+    }
+    
+    // Cleared before they are called: this breaks the retain cycle, and a callback can
+    // start the request again with new blocks.
+    HJRequestCompletionBlock completion = succeed ? self.successCompletionBlock : self.failureCompletionBlock;
+    void (^groupCompletion)(HJCoreRequest *, BOOL) = self.groupCompletionBlock;
+    self.groupCompletionBlock = nil;
+    self.resumableDownloadProgressBlock = nil;
+    [self clearCompletionBlock];
+    
+    id<HJRequestDelegate> delegate = self.delegate;
+    if (succeed) {
+        if ([delegate respondsToSelector:@selector(requestFinished:)]) [delegate requestFinished:self];
+    } else {
+        if ([delegate respondsToSelector:@selector(requestFailed:)]) [delegate requestFailed:self];
+    }
+    if (groupCompletion) groupCompletion(self, succeed);
+    if (completion) completion(self);
+    
+    if (!stopped) HJNotifyAccessories(self.requestAccessories, @selector(requestDidStop:), self);
 }
 
 - (void)startWithCompletionBlockWithSuccess:(HJRequestCompletionBlock)success
@@ -114,6 +201,14 @@ NSString *const HJRequestValidationErrorDomain = @"com.hj.request.validation";
 }
 
 #pragma mark - Subclass Override
+
+- (HJNetworkAgent *)networkAgent {
+    return _networkAgent ?: [[[self class] agentClass] sharedAgent];
+}
+
++ (Class)agentClass {
+    return [HJNetworkAgent class];
+}
 
 - (void)requestCompletePreprocessor {
 }
@@ -210,7 +305,7 @@ NSString *const HJRequestValidationErrorDomain = @"com.hj.request.validation";
 
 /// Custom
 - (BOOL)customErrorValidator:(NSError * _Nullable __autoreleasing *)error {
-    *error = nil;
+    if (error) *error = nil;
     return NO;
 }
 

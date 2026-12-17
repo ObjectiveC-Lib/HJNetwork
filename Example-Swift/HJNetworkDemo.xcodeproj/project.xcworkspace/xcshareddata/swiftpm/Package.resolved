@@ -1,0 +1,42 @@
+{
+  "originHash" : "f554f09ad4813e1c3c094def7a856847f5dec797b35d699add9502dd76073538",
+  "pins" : [
+    {
+      "identity" : "afnetworking",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/ObjectiveC-Lib/AFNetworking.git",
+      "state" : {
+        "revision" : "720e16de9d3167b4440271d81bb1f981f530ffbc",
+        "version" : "4.0.3"
+      }
+    },
+    {
+      "identity" : "hjcache",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/ObjectiveC-Lib/HJCache.git",
+      "state" : {
+        "revision" : "c51e710e4bf8a08c9b1f9e4d49b9800e763c3c76",
+        "version" : "3.0.0"
+      }
+    },
+    {
+      "identity" : "hjtask",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/ObjectiveC-Lib/HJTask.git",
+      "state" : {
+        "revision" : "3727f48f3e0fb415179eed8e3f63e9d67b1b0f24",
+        "version" : "2.0.0"
+      }
+    },
+    {
+      "identity" : "sdwebimage",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/SDWebImage/SDWebImage.git",
+      "state" : {
+        "revision" : "2de3a496eaf6df9a1312862adcfd54acd73c39c0",
+        "version" : "5.21.7"
+      }
+    }
+  ],
+  "version" : 3
+}

@@ -11,27 +11,49 @@
 @implementation HJRequestEventAccessory
 
 - (void)requestWillStart:(id)request {
-    if (self.willStartBlock != nil) {
-        self.willStartBlock(request);
-        self.willStartBlock = nil;
-    }
+    void (^block)(id) = self.willStartBlock;
+    self.willStartBlock = nil;
+    if (block) block(request);
 }
 
 - (void)requestWillStop:(id)request {
-    if (self.willStopBlock != nil) {
-        self.willStopBlock(request);
-        self.willStopBlock = nil;
-    }
+    void (^block)(id) = self.willStopBlock;
+    self.willStopBlock = nil;
+    if (block) block(request);
 }
 
 - (void)requestDidStop:(id)request {
-    if (self.didStopBlock != nil) {
-        self.didStopBlock(request);
-        self.didStopBlock = nil;
-    }
+    void (^block)(id) = self.didStopBlock;
+    self.didStopBlock = nil;
+    if (block) block(request);
 }
 
 @end
+
+/// Added by the start methods below, for one run
+@interface HJSingleRunEventAccessory : HJRequestEventAccessory
+@end
+
+@implementation HJSingleRunEventAccessory
+
+- (void)requestDidStop:(id)request {
+    [[request requestAccessories] removeObjectIdenticalTo:self];
+    [super requestDidStop:request];
+}
+
+@end
+
+static HJRequestEventAccessory *HJMakeSingleRunAccessory(NSMutableArray *accessories, void (^willStart)(id), void (^willStop)(id), void (^didStop)(id)) {
+    // That of a run which has not ended: it is replaced now
+    for (id accessory in [accessories copy]) {
+        if ([accessory isKindOfClass:[HJSingleRunEventAccessory class]]) [accessories removeObjectIdenticalTo:accessory];
+    }
+    HJSingleRunEventAccessory *accessory = [HJSingleRunEventAccessory new];
+    accessory.willStartBlock = willStart;
+    accessory.willStopBlock = willStop;
+    accessory.didStopBlock = didStop;
+    return accessory;
+}
 
 @implementation HJCoreRequest (HJRequestEventAccessory)
 
@@ -40,11 +62,7 @@
                    success:(nullable HJRequestCompletionBlock)success
                    failure:(nullable HJRequestCompletionBlock)failure
                    didStop:(nullable HJRequestCompletionBlock)didStop {
-    HJRequestEventAccessory *accessory = [HJRequestEventAccessory new];
-    accessory.willStartBlock = willStart;
-    accessory.willStopBlock = willStop;
-    accessory.didStopBlock = didStop;
-    [self addAccessory:accessory];
+    [self addAccessory:HJMakeSingleRunAccessory(self.requestAccessories, willStart, willStop, didStop)];
     [self startWithCompletionBlockWithSuccess:success
                                       failure:failure];
 }
@@ -58,14 +76,9 @@
                    success:(nullable void (^)(HJBatchRequest *batchRequest))success
                    failure:(nullable void (^)(HJBatchRequest *batchRequest))failure
                    didStop:(nullable void (^)(HJBatchRequest *batchRequest))didStop {
-    HJRequestEventAccessory *accessory = [HJRequestEventAccessory new];
-    accessory.willStartBlock = willStart;
-    accessory.willStopBlock = willStop;
-    accessory.didStopBlock = didStop;
-    [self addAccessory:accessory];
+    [self addAccessory:HJMakeSingleRunAccessory(self.requestAccessories, willStart, willStop, didStop)];
     [self startWithCompletionBlockWithSuccess:success
                                       failure:failure];
 }
 
 @end
-

@@ -6,6 +6,8 @@
 //  Copyright © 2022 HJNetwork. All rights reserved.
 //
 
+/// Internal, not a public header.
+
 #import <Foundation/Foundation.h>
 
 /*! Determines the cache storage policy for a response.

@@ -6,6 +6,7 @@
 //
 
 #import "DMSDWebImageManager.h"
+#import <CommonCrypto/CommonDigest.h>
 #import "DMSDWebImageOperation.h"
 #import <pthread/pthread.h>
 
@@ -86,8 +87,8 @@ static inline NSString * _Nonnull DMFileNameForKey(NSString * _Nullable key, BOO
 }
 
 + (instancetype)sharedManager {
+    static id instance = nil;
     static dispatch_once_t once;
-    static id instance;
     dispatch_once(&once, ^{
         instance = [[self alloc] initWithNamespace:@"Store" diskDirectory:[self.class defaultDiskDocumentDirectory]];
     });

@@ -12,6 +12,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// Each block is called once, and released before that. Set them again to use the accessory for another start.
 @interface HJRequestEventAccessory : NSObject <HJRequestAccessory>
 
 @property (nonatomic, copy, nullable) void (^willStartBlock)(id);
@@ -22,6 +23,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface HJCoreRequest (HJRequestEventAccessory)
 
+/// The blocks belong to this start only: they are not called for a later one.
 - (void)startWithWillStart:(nullable HJRequestCompletionBlock)willStart
                   willStop:(nullable HJRequestCompletionBlock)willStop
                    success:(nullable HJRequestCompletionBlock)success
@@ -32,6 +34,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface HJBatchRequest (HJRequestEventAccessory)
 
+/// The blocks belong to this start only: they are not called for a later one.
 - (void)startWithWillStart:(nullable void (^)(HJBatchRequest *batchRequest))willStart
                   willStop:(nullable void (^)(HJBatchRequest *batchRequest))willStop
                    success:(nullable void (^)(HJBatchRequest *batchRequest))success

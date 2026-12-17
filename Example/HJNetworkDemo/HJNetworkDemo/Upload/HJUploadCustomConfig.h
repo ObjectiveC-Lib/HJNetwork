@@ -7,10 +7,9 @@
 
 #import <HJNetwork/HJUpload.h>
 
-#define HJCryptoBufferExtendSize (28) // Bytes
-
 NS_ASSUME_NONNULL_BEGIN
 
+/// Fragments of 1 MB, sent with a stream. With cryptoEnable, each bufferSize bytes are encrypted with AES.
 @interface HJUploadCustomConfig : HJUploadConfig
 
 @end

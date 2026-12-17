@@ -41,16 +41,9 @@ static CFIndex FixPostSchemeSeparator(NSURL *url, NSMutableData *urlData, CFInde
     NSUInteger  cursor;
     NSUInteger  separatorLength;
     NSUInteger  expectedSeparatorLength;
-    
-    // assert(url != nil);
-    // assert(urlData != nil);
-    // assert(bytesInserted >= 0);
-    
+
     range = CFURLGetByteRangeForComponent( (CFURLRef) url, kCFURLComponentScheme, NULL);
     if (range.location != kCFNotFound) {
-        assert(range.location >= 0);
-        assert(range.length >= 0);
-        
         urlDataBytes  = [urlData mutableBytes];
         urlDataLength = [urlData length];
         
@@ -90,16 +83,9 @@ static CFIndex LowercaseScheme(NSURL *url, NSMutableData *urlData, CFIndex bytes
     CFRange     range;
     uint8_t *   urlDataBytes;
     CFIndex     i;
-    
-    assert(url != nil);
-    assert(urlData != nil);
-    assert(bytesInserted >= 0);
-    
+
     range = CFURLGetByteRangeForComponent( (CFURLRef) url, kCFURLComponentScheme, NULL);
     if (range.location != kCFNotFound) {
-        assert(range.location >= 0);
-        assert(range.length >= 0);
-        
         urlDataBytes = [urlData mutableBytes];
         for (i = range.location + bytesInserted; i < (range.location + bytesInserted + range.length); i++) {
             urlDataBytes[i] = (uint8_t) tolower_l(urlDataBytes[i], NULL);
@@ -118,16 +104,9 @@ static CFIndex LowercaseHost(NSURL *url, NSMutableData *urlData, CFIndex bytesIn
     CFRange     range;
     uint8_t *   urlDataBytes;
     CFIndex     i;
-    
-    assert(url != nil);
-    assert(urlData != nil);
-    assert(bytesInserted >= 0);
-    
+
     range = CFURLGetByteRangeForComponent( (CFURLRef) url, kCFURLComponentHost, NULL);
     if (range.location != kCFNotFound) {
-        assert(range.location >= 0);
-        assert(range.length >= 0);
-        
         urlDataBytes = [urlData mutableBytes];
         for (i = range.location + bytesInserted; i < (range.location + bytesInserted + range.length); i++) {
             urlDataBytes[i] = (uint8_t) tolower_l(urlDataBytes[i], NULL);
@@ -145,18 +124,11 @@ static CFIndex LowercaseHost(NSURL *url, NSMutableData *urlData, CFIndex bytesIn
 static CFIndex FixEmptyHost(NSURL *url, NSMutableData *urlData, CFIndex bytesInserted) {
     CFRange     range;
     CFRange     rangeWithSeparator;
-    
-    assert(url != nil);
-    assert(urlData != nil);
-    assert(bytesInserted >= 0);
-    
+
     range = CFURLGetByteRangeForComponent( (CFURLRef) url, kCFURLComponentHost, &rangeWithSeparator);
     if (range.length == 0) {
         NSUInteger  localhostLength;
-        
-        assert(range.location >= 0);
-        assert(range.length >= 0);
-        
+
         localhostLength = strlen("localhost");
         if (range.location != kCFNotFound) {
             [urlData replaceBytesInRange:NSMakeRange( (NSUInteger) range.location + (NSUInteger) bytesInserted, 0) withBytes:"localhost" length:localhostLength];
@@ -178,70 +150,13 @@ static CFIndex FixEmptyHost(NSURL *url, NSMutableData *urlData, CFIndex bytesIns
 static CFIndex FixEmptyPath(NSURL *url, NSMutableData *urlData, CFIndex bytesInserted) {
     CFRange     range;
     CFRange     rangeWithSeparator;
-        
-    // assert(url != nil);
-    // assert(urlData != nil);
-    // assert(bytesInserted >= 0);
-    
+
     range = CFURLGetByteRangeForComponent( (CFURLRef) url, kCFURLComponentPath, &rangeWithSeparator);
     // The following is not a typo.  We use rangeWithSeparator to find where to insert the
     // "/" and the range length to decide whether we /need/ to insert the "/".
     if ((rangeWithSeparator.location != kCFNotFound) && (range.length == 0) ) {
-        assert(range.location >= 0);
-        assert(range.length >= 0);
-        assert(rangeWithSeparator.location >= 0);
-        assert(rangeWithSeparator.length >= 0);
-        
         [urlData replaceBytesInRange:NSMakeRange( (NSUInteger) rangeWithSeparator.location + (NSUInteger) bytesInserted, 0) withBytes:"/" length:1];
         bytesInserted += 1;
-    }
-    return bytesInserted;
-}
-
-/*! If the user specified the default port (80 for HTTP, 443 for HTTPS), remove it from the URL.
- *  \details Actually this code is disabled because the equivalent code in the default protocol
- *  handler has also been disabled; some setups depend on get the port number in the URL, even if it
- *  is the default.
- *  \param url The original URL to work on.
- *  \param urlData The URL as a mutable buffer; the routine modifies this.
- *  \param bytesInserted The number of bytes that have been inserted so far the mutable buffer.
- *  \returns An updated value of bytesInserted or kCFNotFound if the URL must be reparsed.
- */
-__attribute__((unused)) static CFIndex DeleteDefaultPort(NSURL *url, NSMutableData *urlData, CFIndex bytesInserted) {
-    NSString *scheme;
-    BOOL        isHTTP;
-    BOOL        isHTTPS;
-    CFRange     range;
-    uint8_t *   urlDataBytes;
-    NSString *portNumberStr;
-    int         portNumber;
-    
-    assert(url != nil);
-    assert(urlData != nil);
-    assert(bytesInserted >= 0);
-    
-    scheme = [[url scheme] lowercaseString];
-    assert(scheme != nil);
-    
-    isHTTP  = [scheme isEqual:@"http" ];
-    isHTTPS = [scheme isEqual:@"https"];
-    
-    range = CFURLGetByteRangeForComponent( (CFURLRef) url, kCFURLComponentPort, NULL);
-    if (range.location != kCFNotFound) {
-        assert(range.location >= 0);
-        assert(range.length >= 0);
-        
-        urlDataBytes = [urlData mutableBytes];
-        
-        portNumberStr = [[NSString alloc] initWithBytes:&urlDataBytes[range.location + bytesInserted] length:(NSUInteger) range.length encoding:NSUTF8StringEncoding];
-        if (portNumberStr != nil) {
-            portNumber = [portNumberStr intValue];
-            if ((isHTTP && (portNumber == 80)) || (isHTTPS && (portNumber == 443)) ) {
-                // -1 and +1 to account for the leading ":"
-                [urlData replaceBytesInRange:NSMakeRange((NSUInteger) range.location + (NSUInteger) bytesInserted - 1, (NSUInteger) range.length + 1) withBytes:NULL length:0];
-                bytesInserted -= (range.length + 1);
-            }
-        }
     }
     return bytesInserted;
 }
@@ -285,29 +200,23 @@ static void CanonicaliseHeaders(NSMutableURLRequest * request) {
 #pragma mark * API
 
 extern NSMutableURLRequest * HJCanonicalRequestForRequest(NSURLRequest *request) {
-    assert(request != nil);
-    
     // Make a mutable copy of the request.
     NSMutableURLRequest *result = [request mutableCopy];
     
     // First up check that we're dealing with HTTP or HTTPS.  If not, do nothing (why were we we even called?).
     NSString *scheme = [[[request URL] scheme] lowercaseString];
-    assert(scheme != nil);
     
-    if (![scheme isEqual:@"http" ] && ![scheme isEqual:@"https"] && ![HJCustomScheme containsScheme:scheme]) {
-        assert(NO);
-    } else {
+    // A custom scheme can be unregistered by another thread at any time
+    if ([scheme isEqual:@"http"] || [scheme isEqual:@"https"] || [HJCustomScheme containsScheme:scheme]) {
         static const CanonicalRequestStepFunction kStepFunctions[] = {
             FixPostSchemeSeparator,
             LowercaseScheme,
             LowercaseHost,
             FixEmptyHost,
-            // DeleteDefaultPort,       -- The built-in canonicalizer has stopped doing this, so we don't do it either.
             FixEmptyPath
         };
         
         NSURL *requestURL = [request URL];
-        assert(requestURL != nil);
         
         // Canonicalise the URL by executing each of our step functions.
         CFIndex bytesInserted = kCFNotFound;
@@ -316,33 +225,25 @@ extern NSMutableURLRequest * HJCanonicalRequestForRequest(NSURLRequest *request)
         size_t stepCount = sizeof(kStepFunctions) / sizeof(*kStepFunctions);
         for (stepIndex = 0; stepIndex < stepCount; stepIndex++) {
             // If we don't have valid URL data, create it from the URL.
-            assert(requestURL != nil);
             if (bytesInserted == kCFNotFound) {
                 NSData *urlDataImmutable = CFBridgingRelease( CFURLCreateData(NULL, (CFURLRef) requestURL, kCFStringEncodingUTF8, true) );
-                assert(urlDataImmutable != nil);
                 
+                if (!urlDataImmutable) return result;
                 urlData = [urlDataImmutable mutableCopy];
-                assert(urlData != nil);
                 
                 bytesInserted = 0;
             }
-            assert(urlData != nil);
             
             // Run the step.
             bytesInserted = kStepFunctions[stepIndex](requestURL, urlData, bytesInserted);
-            
-            // Note: The following logging is useful when debugging this code.  Change the
-            // if expression to YES to enable it.
-            if (NO) {
-                fprintf(stderr, "  [%zu] %.*s\n", stepIndex, (int) [urlData length], (const char *) [urlData bytes]);
-            }
             
             // If the step invalidated our URL (or we're on the last step, whereupon we'll need
             // the URL outside of the loop), recreate the URL from the URL data.
             if ((bytesInserted == kCFNotFound) || ((stepIndex + 1) == stepCount) ) {
                 requestURL = CFBridgingRelease( CFURLCreateWithBytes(NULL, [urlData bytes], (CFIndex) [urlData length], kCFStringEncodingUTF8, NULL) );
-                assert(requestURL != nil);
                 
+                // Not every URL can be repaired, the system decides what to do with it
+                if (!requestURL) return result;
                 urlData = nil;
             }
         }
@@ -357,17 +258,16 @@ extern NSMutableURLRequest * HJCanonicalRequestForRequest(NSURLRequest *request)
 }
 
 extern NSMutableURLRequest * HJGetMutablePostRequestIncludeBodyForRequest(NSURLRequest *request) {
-    assert(request != nil);
-    
     NSMutableURLRequest *req = [request mutableCopy];
     if ([request.HTTPMethod isEqualToString:@"POST"]) {
-        if (!request.HTTPBody) {
+        if (!request.HTTPBody && request.HTTPBodyStream) {
             NSInteger maxLength = 1024;
             uint8_t d[maxLength];
             NSInputStream *stream = request.HTTPBodyStream;
             NSMutableData *data = [[NSMutableData alloc] init];
             [stream open];
             BOOL endOfStreamReached = NO;
+            BOOL failed = NO;
             //不能用 [stream hasBytesAvailable]) 判断，处理图片文件的时候这里的[stream hasBytesAvailable]会始终返回YES，导致在while里面死循环。
             while (!endOfStreamReached) {
                 NSInteger bytesRead = [stream read:d maxLength:maxLength];
@@ -375,11 +275,13 @@ extern NSMutableURLRequest * HJGetMutablePostRequestIncludeBodyForRequest(NSURLR
                     endOfStreamReached = YES;
                 } else if (bytesRead == -1) { //文件读取错误
                     endOfStreamReached = YES;
+                    failed = YES;
                 } else if (stream.streamError == nil) {
                     [data appendBytes:(void *)d length:bytesRead];
                 }
             }
-            req.HTTPBody = [data copy];
+            // 读取失败时保留原来的 stream，让请求失败，而不是发送不完整的数据
+            if (!failed) req.HTTPBody = data;
             [stream close];
         }
     }

@@ -51,11 +51,12 @@
 #pragma mark - NSCopying
 
 - (id)copyWithZone:(NSZone *)zone {
-    HJRetryRequestConfig *config = [[self class] allocWithZone:zone];
+    HJRetryRequestConfig *config = [[[self class] allocWithZone:zone] init];
     config.allowBackground = self.allowBackground;
     config.retryEnable = self.retryEnable;
     config.retryCount = self.retryCount;
     config.retryInterval = self.retryInterval;
+    config.shouldRetryBlock = self.shouldRetryBlock;
     return config;
 }
 

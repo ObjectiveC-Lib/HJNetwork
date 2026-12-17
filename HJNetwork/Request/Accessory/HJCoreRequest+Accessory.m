@@ -7,41 +7,34 @@
 //
 
 #import "HJCoreRequest+Accessory.h"
-#import "HJRequestAccessory.h"
+#import "HJAnimatingAccessory.h"
 
 @implementation HJCoreRequest (Accessory)
 
-- (HJRequestAccessory *)animatingRequestAccessory {
-    for (id accessory in self.requestAccessories) {
-        if ([accessory isKindOfClass:[HJRequestAccessory class]]){
-            return accessory;
-        }
-    }
-    return nil;
+- (HJRequestAccessory *)addAnimatingAccessory {
+    HJRequestAccessory *accessory = [HJRequestAccessory new];
+    [self addAccessory:accessory];
+    return accessory;
 }
 
 - (UIView *)animatingView {
-    return self.animatingRequestAccessory.animatingView;
+    return HJFindAnimatingAccessory(self.requestAccessories).animatingView;
 }
 
 - (void)setAnimatingView:(UIView *)animatingView {
-    if (!self.animatingRequestAccessory) {
-        [self addAccessory:[HJRequestAccessory accessoryWithAnimatingView:animatingView animatingText:nil]];
-    } else {
-        self.animatingRequestAccessory.animatingView = animatingView;
-    }
+    HJRequestAccessory *accessory = HJFindAnimatingAccessory(self.requestAccessories);
+    if (!accessory && animatingView) accessory = [self addAnimatingAccessory];
+    accessory.animatingView = animatingView;
 }
 
 - (NSString *)animatingText {
-    return self.animatingRequestAccessory.animatingText;
+    return HJFindAnimatingAccessory(self.requestAccessories).animatingText;
 }
 
 - (void)setAnimatingText:(NSString *)animatingText {
-    if (!self.animatingRequestAccessory) {
-        [self addAccessory:[HJRequestAccessory accessoryWithAnimatingView:nil animatingText:animatingText]];
-    } else {
-        self.animatingRequestAccessory.animatingText = animatingText;
-    }
+    HJRequestAccessory *accessory = HJFindAnimatingAccessory(self.requestAccessories);
+    if (!accessory && animatingText) accessory = [self addAnimatingAccessory];
+    accessory.animatingText = animatingText;
 }
 
 @end

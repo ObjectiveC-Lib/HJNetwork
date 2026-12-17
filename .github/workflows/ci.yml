@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash   # with pipefail
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app
+  DESTINATION: platform=iOS Simulator,name=iPhone 17,OS=27.2
+  LANG: en_US.UTF-8
+  # Without the system log, which is half of the output of the tests. They wait while a busy machine does not read it.
+  TEST_RUNNER_OS_ACTIVITY_MODE: disable
+
+jobs:
+  test:
+    name: Tests (${{ matrix.configuration }})
+    runs-on: xcode-27
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Boot the simulator
+        run: .github/boot-simulator.sh "$DESTINATION"
+      - name: Test
+        run: |
+          xcodebuild test -scheme HJNetwork-Package -destination "$DESTINATION" \
+            -configuration ${{ matrix.configuration }} ENABLE_TESTABILITY=YES \
+            -resultBundlePath "$RUNNER_TEMP/result.xcresult" | tee "$RUNNER_TEMP/build.log"
+      - name: No warnings
+        run: .github/check-warnings.sh "$RUNNER_TEMP/build.log"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: tests-${{ matrix.configuration }}
+          path: ${{ runner.temp }}/result.xcresult
+
+  lint:
+    name: pod lib lint
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      # Warnings are allowed because of those in AFNetworking. The other jobs check the ones of HJNetwork.
+      - name: Lint
+        run: |
+          # AFNetworking and HJCache declare iOS 9 and 11, which Xcode 27 no longer builds. The Podfile of an app raises
+          # them in post_install; pod lib lint has no such step.
+          echo 'IPHONEOS_DEPLOYMENT_TARGET = 15.0' > "$RUNNER_TEMP/lint.xcconfig"
+          export XCODE_XCCONFIG_FILE="$RUNNER_TEMP/lint.xcconfig"
+          pod lib lint HJNetwork.podspec --allow-warnings --sources=https://github.com/ObjectiveC-Lib/Specs.git,https://cdn.cocoapods.org/
+
+  examples:
+    name: Examples
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      # Into a folder named HJNetwork, the Swift example refers to it
+      - uses: actions/checkout@v7
+      - name: Boot the simulator
+        run: .github/boot-simulator.sh "$DESTINATION"
+      - name: Run the ObjC example
+        working-directory: Example
+        run: |
+          pod install
+          xcodebuild test -workspace HJNetworkDemo.xcworkspace -scheme HJNetworkDemo -destination "$DESTINATION" \
+            -resultBundlePath "$RUNNER_TEMP/result.xcresult" | tee "$RUNNER_TEMP/build.log"
+      - name: Build the Swift example
+        working-directory: Example-Swift
+        run: |
+          xcodebuild build -project HJNetworkDemo.xcodeproj -scheme HJNetworkDemo -destination "$DESTINATION" \
+            | tee -a "$RUNNER_TEMP/build.log"
+      - name: No warnings
+        run: .github/check-warnings.sh "$RUNNER_TEMP/build.log"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: examples
+          path: ${{ runner.temp }}/result.xcresult
