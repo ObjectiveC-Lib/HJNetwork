@@ -7,118 +7,141 @@
 //
 
 #import "HJDNSResolveManager.h"
-#import <arpa/inet.h>
+#if __has_include(<HJNetwork/HJNetworkUtility.h>)
+#import <HJNetwork/HJNetworkUtility.h>
+#else
+#import "HJNetworkUtility.h"
+#endif
 #import <pthread/pthread.h>
 #import "HJDNSMap.h"
+#import "HJDNSServer.h"
 
 #define Lock() pthread_mutex_lock(&_lock)
 #define Unlock() pthread_mutex_unlock(&_lock)
 
-static BOOL HJIsIPAddress(NSString *str) {
-    if (!str) return NO;
-    
-    int success;
-    struct in_addr dst;
-    struct in6_addr dst6;
-    const char *utf8 = [str UTF8String];
-    
-    success = inet_pton(AF_INET, utf8, &(dst.s_addr)); // check IPv4 address
-    if (!success) {
-        success = inet_pton(AF_INET6, utf8, &dst6); // check IPv6 address
-    }
-    
-    return success;
-}
-
 @interface HJDNSResolveManager ()
-@property (nonatomic, strong) HJDNSMap *dnsMap;
-@property (nonatomic, strong) HJDNSDictionary *defaultDNSDict;
-@property (nonatomic, strong) HJDNSDictionary *remoteDNSDict;
+@property (atomic, strong) HJDNSMap *dnsMap;
 @end
 
 @implementation HJDNSResolveManager {
     pthread_mutex_t _lock;
     dispatch_queue_t _queue;
+    // Guarded by the lock
+    HJDNSNormalizedMap *_defaultMap;
+    HJDNSNormalizedMap *_remoteMap;
+    NSUInteger _negativeCount;
+    NSTimeInterval _recoveryInterval;
+    NSTimeInterval _autoFetchInterval;
+    NSUInteger _fetchSchedule;
+    NSUInteger _fetchCount;
+    NSUInteger _answeredFetch;      // the one _remoteMap comes from
 }
 
 - (void)dealloc {
     pthread_mutex_destroy(&_lock);
 }
 
++ (instancetype)manager {
+    return [[self alloc] init];
+}
+
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _debug = NO;
-        _ignoreNegative = NO;
         _negativeCount = 1;
+        _recoveryInterval = 5 * 60;
         _autoFetchInterval = 1 * 60 * 60;
         pthread_mutex_init(&_lock, NULL);
         _queue = dispatch_queue_create("com.hj.dns.resolve", DISPATCH_QUEUE_SERIAL);
         
-        [self fetchRecursively];
+        [self scheduleFetch];
     }
     return self;
 }
 
-+ (instancetype)sharedManager {
-    static dispatch_once_t once;
-    static id instance;
-    dispatch_once(&once, ^{
-        instance = [[self alloc] init];
-    });
-    return instance;
+- (NSUInteger)negativeCount {
+    Lock();
+    NSUInteger count = _negativeCount;
+    Unlock();
+    return count;
+}
+
+- (void)setNegativeCount:(NSUInteger)negativeCount {
+    Lock();
+    _negativeCount = negativeCount;
+    self.dnsMap.negativeCount = negativeCount;
+    Unlock();
+}
+
+- (NSTimeInterval)recoveryInterval {
+    Lock();
+    NSTimeInterval interval = _recoveryInterval;
+    Unlock();
+    return interval;
+}
+
+- (void)setRecoveryInterval:(NSTimeInterval)recoveryInterval {
+    Lock();
+    _recoveryInterval = recoveryInterval;
+    self.dnsMap.recoveryInterval = recoveryInterval;
+    Unlock();
+}
+
+- (NSTimeInterval)autoFetchInterval {
+    Lock();
+    NSTimeInterval interval = _autoFetchInterval;
+    Unlock();
+    return interval;
+}
+
+- (void)setAutoFetchInterval:(NSTimeInterval)autoFetchInterval {
+    Lock();
+    _autoFetchInterval = autoFetchInterval;
+    Unlock();
+    [self scheduleFetch];
 }
 
 #pragma mark - Resolve Url
 
 - (HJDNSNode *)resolveURL:(NSURL *)originalURL {
-    if (originalURL == nil || originalURL.absoluteString.length == 0) {
-        return nil;
-    }
-    
-    NSString *urlKey = [self filterOutExtraHost:originalURL.absoluteString];
-    NSString *extraHost = [self getExtraHost:originalURL.absoluteString];
+    NSString *url = originalURL.absoluteString;
+    if (url.length == 0) return nil;
     
     HJDNSNode *node = [HJDNSNode new];
-    NSString *host = [NSURL URLWithString:urlKey].host;
-    if (HJIsIPAddress(host)) {
-        node.url = urlKey;
-        if ([extraHost length] > 0) {
-            node.host = extraHost;
+    node.url = url;
+    HJDNSServer *server = [HJDNSServer serverWithURL:url];
+    if (!server) return node;
+    
+    // https://user:password@host are credentials, https://xyz.com@host names the Host header
+    BOOL hasCredentials = [server.userInfo containsString:@":"];
+    
+    if (HJNetworkIsIPAddress(server.host)) {
+        if (server.userInfo.length > 0 && !hasCredentials) {
+            node.url = [server.key stringByAppendingString:server.rest];
+            node.host = server.userInfo;
         }
         return node;
     }
     
-    NSString *mapKey = [self.class getUrlMapKeyWithPort:[NSURL URLWithString:urlKey]];
-    NSDictionary *mapNode = nil;
-    if (!HJIsIPAddress([NSURL URLWithString:mapKey].host)) {
-        Lock();
-        mapNode = [self.dnsMap getDNSNode:mapKey];
-        Unlock();
-    }
-    
-    NSString *nodeKey = nil;
-    NSString *mapValue = nil;
-    if (mapNode && mapNode.count) {
-        nodeKey = mapNode[@"key"];
-        mapValue = mapNode[@"value"];
-    }
-    
-    if (mapValue.length != 0) {
-        node.url = [originalURL.absoluteString stringByReplacingOccurrencesOfString:mapKey withString:mapValue];
-        if (HJIsIPAddress([NSURL URLWithString:mapValue].host)) {
-            node.host = [NSURL URLWithString:nodeKey].host;
-        } else {
-            node.host = [NSURL URLWithString:mapValue].host;
+    NSDictionary *mapNode = [self.dnsMap getDNSNode:server.key];
+    NSString *address = mapNode[@"value"];
+    if (address.length > 0) {
+        HJDNSServer *target = [HJDNSServer serverWithURL:address];
+        // An IP needs the domain it stands for
+        if (HJNetworkIsIPAddress(target.host)) target = [HJDNSServer serverWithURL:mapNode[@"key"]];
+        node.host = target.hostHeader;
+        
+        NSRange separator = [address rangeOfString:@"://"];
+        if (hasCredentials && separator.location != NSNotFound) {
+            address = [address stringByReplacingCharactersInRange:NSMakeRange(NSMaxRange(separator), 0)
+                                                       withString:[server.userInfo stringByAppendingString:@"@"]];
         }
+        node.url = [address stringByAppendingString:server.rest];
     } else {
-        node.url = originalURL.absoluteString;
-        if (!HJIsIPAddress(originalURL.host)) {
-            node.host = originalURL.host;
-        }
+        node.host = server.hostHeader;
     }
     
-    if (self.debug) NSLog(@"HJ_DNS_Use_Get: MapKey = %@, MapValue = %@", mapKey, mapValue);
+    if (self.debug) HJLog(nil, @"DNS get: MapKey = %@, MapValue = %@", server.key, mapNode[@"value"]);
     
     return node;
 }
@@ -128,7 +151,7 @@ static BOOL HJIsIPAddress(NSString *str) {
 }
 
 - (void)setNegativeUrl:(NSString *)url key:(NSString *)key {
-    [self markUrl:url key:key isNegative:YES];
+    [self markUrl:url host:key isNegative:YES];
 }
 
 - (void)setPositiveUrl:(NSString *)url host:(NSString *)host {
@@ -136,205 +159,126 @@ static BOOL HJIsIPAddress(NSString *str) {
 }
 
 - (void)setPositiveUrl:(NSString *)url key:(NSString *)key {
-    [self markUrl:url key:key isNegative:NO];
+    [self markUrl:url host:key isNegative:NO];
 }
 
+/// The host can also be a whole key, scheme://host:port
 - (void)markUrl:(NSString *)url host:(NSString *)host isNegative:(BOOL)isNegative {
-    if (_ignoreNegative || !url || url.length <= 0) return;
+    if (self.ignoreNegative) return;
     
-    //NSLog(@"url = %@, host = %@", url, host);
+    HJDNSServer *address = [HJDNSServer serverWithURL:url];
+    if (!address) return;
     
-    if (!host || host.length <= 0) {
-        host = [NSURL URLWithString:url].host;
+    HJDNSServer *keyServer = address;
+    if (host.length > 0) {
+        NSString *key = [host containsString:@"://"] ? host : [NSString stringWithFormat:@"%@://%@", address.scheme, host];
+        keyServer = [HJDNSServer serverWithURL:key];
+        if (!keyServer) return;
+        if (keyServer.port.length == 0) keyServer.port = address.port;
     }
     
-    NSString *mapKey = host;
-    NSString *mapValue = [self.class getUrlMapKeyWithPort:[NSURL URLWithString:url]];
+    if (self.debug) HJLog(nil, @"DNS set %@: MapKey = %@, MapValue = %@", isNegative ? @"Negative" : @"Positive", keyServer.key, address.key);
     
-    NSURL *valueURL = [NSURL URLWithString:mapValue];
-    NSURL *keyURL = [NSURL URLWithString:host];
-    
-    if (!keyURL.scheme) {
-        if (valueURL.scheme && valueURL.scheme.length > 0) {
-            mapKey = [NSString stringWithFormat:@"%@://%@", valueURL.scheme, mapKey];
+    HJDNSMap *map = self.dnsMap;
+    // With and without the port, the map can contain either
+    for (NSString *key in [NSOrderedSet orderedSetWithObjects:keyServer.key, keyServer.keyWithoutPort, nil]) {
+        if (isNegative) {
+            [map setNegativeDNSValue:address.key key:key];
+        } else {
+            [map setPositiveDNSValue:address.key key:key];
         }
     }
-    
-    if (!keyURL.port.stringValue) {
-        if (valueURL.port && valueURL.port.intValue > 0) {
-            mapKey = [NSString stringWithFormat:@"%@:%@", mapKey, valueURL.port.stringValue];
-        }
-    }
-    
-    NSString *mapKey1 = [self.class getUrlMapKeyWithoutPort:[NSURL URLWithString:mapKey]];
-    
-    //NSLog(@"mapValue = %@, mapKey = %@, mapKey1 = %@", mapValue, mapKey, mapKey1);
-    
-    Lock();
-    if (isNegative) {
-        if (self.debug) NSLog(@"HJ_DNS_Use_Set_Negative: MapKey = %@, MapValue = %@", mapKey1, mapValue);
-        [self.dnsMap setNegativeDNSValue:mapValue key:mapKey];
-        if (![mapKey isEqualToString:mapKey1]) {
-            [self.dnsMap setNegativeDNSValue:mapValue key:mapKey1];
-        }
-    } else {
-        if (self.debug) NSLog(@"HJ_DNS_Use_Set_Positive: MapKey = %@, MapValue = %@", mapKey1, mapValue);
-        [self.dnsMap setPositiveDNSValue:mapValue key:mapKey];
-        if (![mapKey isEqualToString:mapKey1]) {
-            [self.dnsMap setPositiveDNSValue:mapValue key:mapKey1];
-        }
-    }
-    Unlock();
-}
-
-- (void)markUrl:(NSString *)url key:(NSString *)key isNegative:(BOOL)isNegative {
-    [self markUrl:url host:key isNegative:isNegative];
 }
 
 #pragma mark - Default Map
 
 - (void)setDefaultDNS:(HJDNSDictionary *)dict {
-    if (dict == nil || !dict.count) {
-        [self fetchRemoteDNS];
-        return;
+    if (dict) {
+        HJDNSNormalizedMap *map = HJDNSNormalizeMap(dict);
+        Lock();
+        _defaultMap = map;
+        Unlock();
+        [self composeDNSMap];
     }
-    
-    Lock();
-    self.defaultDNSDict = [[NSDictionary alloc] initWithDictionary:dict];
-    Unlock();
-    
-    [self composeDNSMap];
     [self fetchRemoteDNS];
 }
 
 #pragma mark - Fetch Server Map
 
 - (void)fetchRemoteDNS {
-    __weak typeof(self) weakSelf = self;
+    __weak typeof(self) _self = self;
     dispatch_async(_queue, ^{
-        if (self.dnsRemoteDictBlock) {
-            HJDNSDictBlock dnsDict = ^(HJDNSDictionary *dict) {
-                Lock();
-                weakSelf.remoteDNSDict = [[NSDictionary alloc] initWithDictionary:dict];
-                Unlock();
-                [self composeDNSMap];
-            };
-            self.dnsRemoteDictBlock(self.dnsRemoteUrl, dnsDict);
-        }
+        [_self askForRemoteDNS];
     });
+}
+
+- (void)askForRemoteDNS {
+    HJDNSRemoteDictBlock block = self.dnsRemoteDictBlock;
+    if (!block) return;
+    
+    Lock();
+    NSUInteger fetch = ++_fetchCount;
+    Unlock();
+    // The answer can take long or never come, it does not keep the manager
+    __weak typeof(self) _self = self;
+    block(self.dnsRemoteUrl, ^(HJDNSDictionary *dict) {
+        [_self useRemoteDNS:dict ofFetch:fetch];
+    });
+}
+
+- (void)useRemoteDNS:(HJDNSDictionary *)dict ofFetch:(NSUInteger)fetch {
+    // Nil or something else than a dictionary: the fetch failed, the last map is still the best
+    if (![dict isKindOfClass:[NSDictionary class]]) return;
+    
+    HJDNSNormalizedMap *map = HJDNSNormalizeMap(dict);
+    Lock();
+    BOOL isLate = fetch < _answeredFetch;
+    if (!isLate) {
+        _answeredFetch = fetch;
+        _remoteMap = map;
+    }
+    Unlock();
+    if (!isLate) [self composeDNSMap];
 }
 
 - (void)composeDNSMap {
     Lock();
     NSMutableDictionary *dict = [NSMutableDictionary new];
-    if (self.defaultDNSDict) {
-        [dict addEntriesFromDictionary:self.defaultDNSDict];
-    }
-    if (self.remoteDNSDict) {
-        [dict addEntriesFromDictionary:self.remoteDNSDict];
-    }
-    self.dnsMap = [[HJDNSMap alloc] initWithDict:dict negativeCount:_negativeCount];
+    if (_defaultMap) [dict addEntriesFromDictionary:_defaultMap];
+    if (_remoteMap) [dict addEntriesFromDictionary:_remoteMap];
+    HJDNSMap *map = [[HJDNSMap alloc] initWithMap:dict negativeCount:_negativeCount];
+    map.recoveryInterval = _recoveryInterval;
+    self.dnsMap = map;
     Unlock();
     
-    if (self.debug) NSLog(@"HJ_DNS_Map = %@", self.dnsMap);
+    if (self.debug) HJLog(nil, @"DNS map = %@", map);
 }
 
 #pragma mark - Private
 
-- (void)fetchRecursively {
+/// Replaces the former schedule
+- (void)scheduleFetch {
+    Lock();
+    NSUInteger schedule = ++_fetchSchedule;
+    NSTimeInterval interval = _autoFetchInterval;
+    Unlock();
+    if (!(interval > 0)) return;  // also NaN
+    interval = MIN(interval, 365 * 24 * 60 * 60.0);  // a larger one does not fit into dispatch_time
+    
     __weak typeof(self) _self = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(_autoFetchInterval * NSEC_PER_SEC)), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-        __strong typeof(_self) self = _self;
-        if (!self) return;
-        [self fetchRemoteDNS];
-        [self fetchRecursively];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [_self fetchForSchedule:schedule];
     });
 }
 
-/// return: scheme://host
-+ (NSString *)getUrlMapKeyWithoutPort:(NSURL *)url {
-    NSString *urlKey = [NSString stringWithFormat:@"%@://%@", url.scheme, url.host];
-    return urlKey;
-}
-
-/// return: scheme://host:port
-+ (NSString *)getUrlMapKeyWithPort:(NSURL *)url {
-    NSString *port = @"";
-    if (url.port != nil) {
-        port = [NSString stringWithFormat:@":%d", url.port.intValue];
-    }
-    NSString *urlKey = [NSString stringWithFormat:@"%@://%@%@", url.scheme, url.host, port];
+- (void)fetchForSchedule:(NSUInteger)schedule {
+    Lock();
+    BOOL isCurrent = schedule == _fetchSchedule;
+    Unlock();
+    if (!isCurrent) return;
     
-    return urlKey;
-}
-
-/* https://xyz.com@abc.com -> https://abc.com */
-/* Return url without exra host */
-- (NSString *)filterOutExtraHost:(NSString *)urlKey {
-    NSRange startFound = [urlKey rangeOfString:@"://"];
-    if (startFound.location == NSNotFound) {
-        // no protocol beginning
-        NSString *host = nil;
-        NSRange hostEnd = [urlKey rangeOfString:@"/"];
-        if (hostEnd.location == NSNotFound) {
-            host = urlKey;
-        } else {
-            // contains "/"
-            host = [urlKey substringToIndex:hostEnd.location];
-        }
-        NSRange atFound = [host rangeOfString:@"@"];
-        if (atFound.location == NSNotFound) {
-            return urlKey; // not changed
-        }
-        return [urlKey substringFromIndex:atFound.location + 1];
-    }
-    NSString *host = nil;
-    NSRange hostEnd = [urlKey rangeOfString:@"/" options:NSCaseInsensitiveSearch range:NSMakeRange(startFound.location + 3, urlKey.length - (startFound.location + 3))];
-    if (hostEnd.location == NSNotFound) {
-        host = [urlKey substringFromIndex:startFound.location + 3];
-    } else {
-        // contains "/"
-        host = [urlKey substringWithRange:NSMakeRange(startFound.location + 3, hostEnd.location - (startFound.location + 3) - 1)];
-    }
-    NSRange atFound = [host rangeOfString:@"@"];
-    if (atFound.location == NSNotFound) {
-        return urlKey; // not changed
-    }
-    if (hostEnd.location == NSNotFound) {
-        return [NSString stringWithFormat:@"%@%@", [urlKey substringToIndex:startFound.location + 3], [host substringFromIndex:atFound.location + 1]];
-    } else {
-        return [NSString stringWithFormat:@"%@%@%@", [urlKey substringToIndex:startFound.location + 3], [host substringFromIndex:atFound.location + 1], [urlKey substringFromIndex:hostEnd.location]];
-    }
-}
-
-/* https://xyz.com@abc.com -> xyz.com */
-/* Return extra host from url */
-- (NSString *)getExtraHost:(NSString *)urlKey {
-    NSString *host = nil;
-    NSRange startFound = [urlKey rangeOfString:@"://"];
-    if (startFound.location == NSNotFound) {
-        // no protocol beginning
-        NSRange hostEnd = [urlKey rangeOfString:@"/"];
-        if (hostEnd.location == NSNotFound) {
-            host = urlKey;
-        } else {
-            // contains "/"
-            host = [urlKey substringToIndex:hostEnd.location];
-        }
-    } else {
-        NSRange hostEnd = [urlKey rangeOfString:@"/" options:NSCaseInsensitiveSearch range:NSMakeRange(startFound.location + 3, urlKey.length - (startFound.location + 3))];
-        if (hostEnd.location == NSNotFound) {
-            host = [urlKey substringFromIndex:startFound.location + 3];
-        } else {
-            // contains "/"
-            host = [urlKey substringWithRange:NSMakeRange(startFound.location + 3, hostEnd.location - (startFound.location + 3) - 1)];
-        }
-    }
-    NSRange atFound = [host rangeOfString:@"@"];
-    if (atFound.location == NSNotFound) {
-        return nil; // no extra host
-    }
-    return [host substringToIndex:atFound.location];
+    [self fetchRemoteDNS];
+    [self scheduleFetch];
 }
 
 - (NSString *)description {

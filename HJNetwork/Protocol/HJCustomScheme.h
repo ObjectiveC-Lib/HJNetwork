@@ -6,6 +6,8 @@
 //  Copyright © 2022 HJNetwork. All rights reserved.
 //
 
+/// Internal, not a public header.
+
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -16,6 +18,8 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 
+/// Requests that a HJURLProtocol subclass answers itself, with the method `selector` of the subclass.
+/// `urlString` is a scheme ("myapp", "myapp://") or, for http and https, a URL: then it stands for its host.
 @interface HJCustomScheme : NSObject
 
 + (void)registerScheme:(NSString *)urlString selector:(SEL)selector;

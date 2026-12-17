@@ -10,9 +10,10 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-FOUNDATION_EXPORT NSString *const HJRequestValidationErrorDomain;
+/// The response arrived, but it is not valid. Errors of the connection keep the domain of the system.
+FOUNDATION_EXPORT NSErrorDomain const HJRequestValidationErrorDomain;
 
-NS_ENUM(NSInteger) {
+typedef NS_ERROR_ENUM(HJRequestValidationErrorDomain, HJRequestValidationError) {
     HJRequestValidationErrorInvalidStatusCode = -8,
     HJRequestValidationErrorInvalidJSONFormat = -9,
     HJRequestValidationErrorInvalidCustomError = -10,
@@ -70,15 +71,17 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 @end
 
 @class HJDNSNode;
+@class HJNetworkAgent;
 
 @interface HJCoreRequest : NSObject
-@property (nonatomic, strong, readonly) NSURLSessionTask *requestTask;
-@property (nonatomic, strong, readonly) NSURLRequest *currentRequest;
-@property (nonatomic, strong, readonly) NSURLRequest *originalRequest;
+/// nil before the first start, and while the cache is read or when the answer came from it
+@property (atomic, strong, readonly, nullable) NSURLSessionTask *requestTask;
+@property (nonatomic, strong, readonly, nullable) NSURLRequest *currentRequest;
+@property (nonatomic, strong, readonly, nullable) NSURLRequest *originalRequest;
 /// The cache policy of the receiver. Default is NSURLRequestUseProtocolCachePolicy
 @property (nonatomic, assign) NSURLRequestCachePolicy requestCachePolicy;
 
-@property (nonatomic, strong, readonly) NSHTTPURLResponse *response;
+@property (nonatomic, strong, readonly, nullable) NSHTTPURLResponse *response;
 @property (nonatomic, assign, readonly) NSInteger responseStatusCode;
 @property (nonatomic, strong, readonly, nullable) NSDictionary *responseHeaders;
 @property (nonatomic, strong, readonly, nullable) NSData *responseData;
@@ -93,7 +96,7 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 
 @property (nonatomic, readonly, getter=isCancelled) BOOL cancelled;
 @property (nonatomic, readonly, getter=isExecuting) BOOL executing;
-@property (nonatomic, readwrite, getter=isLoadMore) BOOL loadMore;
+@property (atomic, readwrite, getter=isLoadMore) BOOL loadMore;
 
 #pragma mark - Request Debug
 
@@ -101,6 +104,10 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 @property (nonatomic, assign) BOOL debugLogEnabled;
 
 #pragma mark - Request Configuration
+
+///  Sends this request. Default is the shared agent of `agentClass`; set another one, or override the getter in a class,
+///  to use an agent made with `agentWithConfig:`. Changes apply from the next start on. nil: the default again.
+@property (nonatomic, strong, null_resettable) HJNetworkAgent *networkAgent;
 
 ///  Tag can be used to identify request. Default value is 0.
 @property (nonatomic, assign) NSInteger tag;
@@ -117,11 +124,24 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 
 ///  This value is used to perform resumable download request. Default is nil.
 ///
-///  @discussion NSURLSessionDownloadTask is used when this value is not nil.
-///              The exist file at the path will be removed before the request starts. If request succeed, file will
-///              be saved to this path automatically, otherwise the response will be saved to `responseData`
-///              and `responseString`. For this to work, server must support `Range` and response with
-///              proper `Last-Modified` and/or `Etag`. See `NSURLSessionDownloadTask` for more detail.
+///  @discussion Uses NSURLSessionDownloadTask. Only for GET, also the one of `buildCustomUrlRequest`: other methods fail with
+///              NSFeatureUnsupportedError (NSCocoaErrorDomain) and are not sent.
+///              A successful download atomically replaces the destination. Failure or
+///              cancellation before replacement preserves the existing destination. A path used by another download as
+///              its incomplete file cannot be replaced.
+///              On download failure, at most the first 64 KiB of the downloaded response are available as
+///              `responseData` and, if decodable, `responseString`, without a character that is cut at the
+///              end. Cancellation does not load the response file.
+///              To resume, the server must support `Range` and provide an appropriate `Last-Modified` or `ETag`.
+///              If you set Range, the requested part is the output and automatic resume is disabled. Otherwise
+///              a 206 response must complete an automatic resume and the file size must match Content-Range.
+///              Changing request headers, including Cache-Control, starts a separate download. A session cookie
+///              for the URL disables resume data reuse and storage. Redirects, Set-Cookie and Vary naming Cookie
+///              or * prevent saving resume data.
+///              When downloads share resume data, an older one can't change it once a newer one has used or saved it, or
+///              has finished. The progress of the older one is kept if the newer one ends without any.
+///              Resume data is used once. If the app ends while a download continues, the next one starts over.
+///              When given an existing directory, the download takes the file name from the URL.
 @property (nonatomic, strong, nullable) NSString *resumableDownloadPath;
 ///  Default is NO.
 @property (nonatomic, assign) BOOL ignoreResumableData;
@@ -129,8 +149,10 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 @property (nonatomic, copy, nullable) AFURLSessionTaskProgressBlock uploadProgressBlock;
 
 ///  This can be use to construct HTTP body when needed in POST request. Default is nil.
+///  Kept after the request has ended, so that it can be started again: do not capture the request strongly.
 @property (nonatomic, copy, nullable) AFConstructingBlock constructingBodyBlock;
 
+///  The completion and progress blocks are cleared when the request ends, just before the callbacks.
 - (void)clearCompletionBlock;
 
 - (void)setCompletionBlockWithSuccess:(nullable HJRequestCompletionBlock)success
@@ -140,7 +162,16 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 
 #pragma mark - Request Action
 
+///  A request can be started again, also in its callbacks. Only the last run is reported.
 - (void)start;
+///  The accessories are told right away, if the request was running. Then the failure block
+///  is called with `NSURLErrorCancelled`, the delegate is not.
+///  A download that has already been moved into place completes successfully even if its callback is still pending.
+///  Within the validators, requestCompletePreprocessor and requestFailedPreprocessor, on their thread, it only stops the run
+///  whose answer they look at, not one that was started since.
+///  HJBatchRequest and -[HJNetworkAgent cancelAllRequests] only stop the run that was current when they were called. If a
+///  subclass overrides this method they call it instead, and then a run that was started meanwhile on another thread can
+///  be stopped too.
 - (void)stop;
 - (void)startWithCompletionBlockWithSuccess:(nullable HJRequestCompletionBlock)success
                                     failure:(nullable HJRequestCompletionBlock)failure;
@@ -149,6 +180,9 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
                                    loadMore:(BOOL)loadMore;
 
 #pragma mark - Subclass Override
+
+///  The class whose shared agent is the default of `networkAgent`. Default is HJNetworkAgent.
++ (Class)agentClass;
 
 - (void)requestCompletePreprocessor;
 

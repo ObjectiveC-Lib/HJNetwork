@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash   # with pipefail
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app
+  LANG: en_US.UTF-8
+  # Without the system log, which is half of the output of the tests. They wait while a busy machine does not read it.
+  TEST_RUNNER_OS_ACTIVITY_MODE: disable
+
+jobs:
+  test:
+    name: Tests (${{ matrix.name }})
+    runs-on: xcode-27
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Debug, configuration: Debug, sanitizer: 'NO' }
+          - { name: Release, configuration: Release, sanitizer: 'NO' }
+          - { name: Thread Sanitizer, configuration: Debug, sanitizer: 'YES' }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Boot the simulator
+        run: .github/boot-simulator.sh
+      - name: Test
+        run: |
+          xcodebuild test -scheme HJNetwork-Package -destination "$DESTINATION" \
+            -configuration ${{ matrix.configuration }} ENABLE_TESTABILITY=YES \
+            -enableThreadSanitizer ${{ matrix.sanitizer }} \
+            -resultBundlePath "$RUNNER_TEMP/result.xcresult" | tee "$RUNNER_TEMP/build.log"
+      - name: All test classes ran
+        run: .github/check-tests.sh "$RUNNER_TEMP/build.log"
+      - name: No data races
+        if: matrix.sanitizer == 'YES'
+        run: |
+          if grep -A 30 "WARNING: ThreadSanitizer" "$RUNNER_TEMP/build.log"; then exit 1; fi
+      - name: No warnings
+        run: .github/check-warnings.sh "$RUNNER_TEMP/build.log"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: tests-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/result.xcresult
+            ${{ runner.temp }}/build.log
+
+  lint:
+    name: pod lib lint
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      # Warnings are allowed because of those in AFNetworking. The other jobs check the ones of HJNetwork.
+      - name: Lint
+        run: |
+          # AFNetworking and HJCache declare iOS 9 and 11, which Xcode 27 no longer builds. The Podfile of an app raises
+          # them in post_install; pod lib lint has no such step.
+          echo 'IPHONEOS_DEPLOYMENT_TARGET = 15.0' > "$RUNNER_TEMP/lint.xcconfig"
+          export XCODE_XCCONFIG_FILE="$RUNNER_TEMP/lint.xcconfig"
+          pod lib lint HJNetwork.podspec --allow-warnings --sources=https://github.com/ObjectiveC-Lib/Specs.git,https://cdn.cocoapods.org/
+
+  examples:
+    name: Examples
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      # Into a folder named HJNetwork, the Swift example refers to it
+      - uses: actions/checkout@v7
+      - name: Get AFNetworking, HJCache and HJTask, the examples use the code next to HJNetwork
+        run: |
+          git clone --depth 1 --branch 4.0.4 https://github.com/ObjectiveC-Lib/AFNetworking.git ../AFNetworking
+          git clone --depth 1 https://github.com/ObjectiveC-Lib/HJCache.git ../HJCache
+          git clone --depth 1 https://github.com/ObjectiveC-Lib/HJTask.git ../HJTask
+      - name: Boot the simulator
+        run: .github/boot-simulator.sh
+      - name: Run the ObjC example
+        working-directory: Example
+        run: |
+          pod install
+          xcodebuild test -workspace HJNetworkDemo.xcworkspace -scheme HJNetworkDemo -destination "$DESTINATION" \
+            -resultBundlePath "$RUNNER_TEMP/result.xcresult" | tee "$RUNNER_TEMP/build.log"
+      - name: All UI tests of the ObjC example ran
+        # It has those of the extensions too
+        run: |
+          .github/check-ui-tests.sh "$RUNNER_TEMP/build.log" Example/HJNetworkDemoUITests/HJNetworkDemoUITests.m \
+            Example-Swift/HJNetworkDemoUITests/ExtensionUITests.swift
+      - name: Run the Swift example
+        working-directory: Example-Swift
+        run: |
+          xcodebuild test -workspace HJNetworkDemo.xcworkspace -scheme HJNetworkDemo -destination "$DESTINATION" \
+            -resultBundlePath "$RUNNER_TEMP/result-swift.xcresult" | tee "$RUNNER_TEMP/build-swift.log"
+      - name: All UI tests of the Swift example ran
+        run: .github/check-ui-tests.sh "$RUNNER_TEMP/build-swift.log" Example-Swift/HJNetworkDemoUITests/ExtensionUITests.swift
+      - name: No warnings
+        run: |
+          .github/check-warnings.sh "$RUNNER_TEMP/build.log"
+          .github/check-warnings.sh "$RUNNER_TEMP/build-swift.log"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: examples
+          path: |
+            ${{ runner.temp }}/result.xcresult
+            ${{ runner.temp }}/result-swift.xcresult

@@ -6,17 +6,19 @@
 //  Copyright © 2018 HJNetwork. All rights reserved.
 //
 
-#import <CommonCrypto/CommonDigest.h>
+#if __has_include(<AFNetworking/AFNetworking.h>)
 #import <AFNetworking/AFNetworking.h>
+#else
+#import "AFNetworking.h"
+#endif
 #import "HJNetworkPrivate.h"
+#import <objc/message.h>
+#if __has_include(<HJNetwork/HJNetworkUtility.h>)
+#import <HJNetwork/HJNetworkUtility.h>
+#else
+#import "HJNetworkUtility.h"
+#endif
 
-
-BOOL HJNSStringAvailable(NSString *string) {
-    return (string != nil && [string isKindOfClass:[NSString class]] && string.length > 0);
-}
-
-@implementation HJNetworkPrivate
-@end
 
 @implementation HJNetworkUtils
 
@@ -30,16 +32,8 @@ BOOL HJNSStringAvailable(NSString *string) {
                                                                                  error:&error];
     if (!resumeDictionary || error) return NO;
     
-    // Before iOS 9 & Mac OS X 10.11
-#if (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED < 90000)\
-|| (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED < 101100)
-    NSString *localFilePath = [resumeDictionary objectForKey:@"NSURLSessionResumeInfoLocalPath"];
-    if ([localFilePath length] < 1) return NO;
-    return [[NSFileManager defaultManager] fileExistsAtPath:localFilePath];
-#endif
-    
-    // After iOS 9 we can not actually detects if the cache file exists. This plist file has a somehow
-    // complicated structue. Besides, the plist structure is different between iOS 9 and iOS 10.
+    // We can not actually detects if the cache file exists. This plist file has a somehow
+    // complicated structue.
     // We can only assume that the plist being successfully parsed means the resume data is valid.
     return YES;
 }
@@ -87,13 +81,41 @@ BOOL HJNSStringAvailable(NSString *string) {
     }
 }
 
-+ (void)addDoNotBackupAttribute:(NSString *)path {
-    NSURL *url = [NSURL fileURLWithPath:path];
-    NSError *error = nil;
-    [url setResourceValue:[NSNumber numberWithBool:YES] forKey:NSURLIsExcludedFromBackupKey error:&error];
-    if (error) {
-        NSLog(@"Error to set do not backup attribute, error = %@", error);
++ (BOOL)validateContentOfRequest:(HJCoreRequest *)request run:(id)run error:(NSError * _Nullable __autoreleasing *)error {
+    if (run && (request.currentRun != run || request.stopped)) return NO;
+    id json = [request responseJSONObject];
+    id validator = [request jsonValidator];
+    if (json && validator) {
+        BOOL result = [self validateJSON:json withValidator:validator];
+        if (!result) {
+            if (error) {
+                *error = [NSError errorWithDomain:HJRequestValidationErrorDomain
+                                             code:HJRequestValidationErrorInvalidJSONFormat
+                                         userInfo:@{NSLocalizedDescriptionKey:@"Invalid JSON format"}];
+            }
+            return result;
+        }
     }
+
+    /// Custom
+    NSError * __autoreleasing customError = nil;
+    // jsonValidator can have stopped it
+    if (run && (request.currentRun != run || request.stopped)) return NO;
+    BOOL result = [request customErrorValidator:&customError];
+    if (result) {
+        if (error) {
+            if (customError) {
+                *error = customError;
+            } else {
+                *error = [NSError errorWithDomain:HJRequestValidationErrorDomain
+                                             code:HJRequestValidationErrorInvalidCustomError
+                                         userInfo:@{NSLocalizedDescriptionKey:@"Invalid custom error"}];
+            }
+        }
+        return !result;
+    }
+
+    return YES;
 }
 
 + (NSString *)appVersionString {
@@ -103,21 +125,12 @@ BOOL HJNSStringAvailable(NSString *string) {
 + (NSString *)md5StringFromString:(NSString *)string {
     NSParameterAssert(string != nil && [string length] > 0);
     
-    const char *value = [string UTF8String];
-    unsigned char outputBuffer[CC_MD5_DIGEST_LENGTH];
-    CC_MD5(value, (CC_LONG)strlen(value), outputBuffer);
-    
-    NSMutableString *outputString = [[NSMutableString alloc] initWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
-    for(NSInteger count = 0; count < CC_MD5_DIGEST_LENGTH; count++){
-        [outputString appendFormat:@"%02x", outputBuffer[count]];
-    }
-    
-    return outputString;
+    return HJNetworkMD5String(string);
 }
 
-+ (NSStringEncoding)stringEncodingWithRequest:(HJCoreRequest *)request {
++ (NSStringEncoding)stringEncodingWithResponse:(NSURLResponse *)response {
     NSStringEncoding stringEncoding = NSUTF8StringEncoding;
-    NSString *encodingName = [request.response.textEncodingName copy];
+    NSString *encodingName = response.textEncodingName;
     if (encodingName) {
         CFStringEncoding encoding = CFStringConvertIANACharSetNameToEncoding((CFStringRef)encodingName);
         if (encoding != kCFStringEncodingInvalidId) {
@@ -128,124 +141,13 @@ BOOL HJNSStringAvailable(NSString *string) {
     return stringEncoding;
 }
 
-/// Custom
-+ (NSString *)stringByURLDecode:(NSString *)string {
-    if (!HJNSStringAvailable(string)) return string;
-    
-    if ([string respondsToSelector:@selector(stringByRemovingPercentEncoding)]) {
-        return [string stringByRemovingPercentEncoding];
-    } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        CFStringEncoding en = CFStringConvertNSStringEncodingToEncoding(NSUTF8StringEncoding);
-        NSString *decoded = [string stringByReplacingOccurrencesOfString:@"+"
-                                                              withString:@" "];
-        decoded = (__bridge_transfer NSString *)
-        CFURLCreateStringByReplacingPercentEscapesUsingEncoding(
-                                                                NULL,
-                                                                (__bridge CFStringRef)decoded,
-                                                                CFSTR(""),
-                                                                en);
-        return decoded;
-#pragma clang diagnostic pop
-    }
-}
-
-/// Custom
-+ (BOOL)containsOfString:(NSString *)string originalStr:(NSString *)originalStr {
-    if (string == nil || originalStr == nil) return NO;
-    if (@available(iOS 8.0, *)) {
-        return [originalStr containsString:string];
-    } else {
-        return [originalStr rangeOfString:string].location != NSNotFound;
-    }
-}
-
 @end
 
 
-@implementation HJCoreRequest (RequestAccessory)
-
-- (void)toggleAccessoriesWillStartCallBack {
-    for (id<HJRequestAccessory> accessory in self.requestAccessories) {
-        if ([accessory respondsToSelector:@selector(requestWillStart:)]) {
-            [accessory requestWillStart:self];
+void HJNotifyAccessories(NSArray<id<HJRequestAccessory>> *accessories, SEL selector, id request) {
+    for (id<HJRequestAccessory> accessory in [accessories copy]) {
+        if ([accessory respondsToSelector:selector]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(accessory, selector, request);
         }
     }
 }
-
-- (void)toggleAccessoriesWillStopCallBack {
-    for (id<HJRequestAccessory> accessory in self.requestAccessories) {
-        if ([accessory respondsToSelector:@selector(requestWillStop:)]) {
-            [accessory requestWillStop:self];
-        }
-    }
-}
-
-- (void)toggleAccessoriesDidStopCallBack {
-    for (id<HJRequestAccessory> accessory in self.requestAccessories) {
-        if ([accessory respondsToSelector:@selector(requestDidStop:)]) {
-            [accessory requestDidStop:self];
-        }
-    }
-}
-
-@end
-
-
-@implementation HJBatchRequest (RequestAccessory)
-
-- (void)toggleAccessoriesWillStartCallBack {
-    for (id<HJRequestAccessory> accessory in self.requestAccessories) {
-        if ([accessory respondsToSelector:@selector(requestWillStart:)]) {
-            [accessory requestWillStart:self];
-        }
-    }
-}
-
-- (void)toggleAccessoriesWillStopCallBack {
-    for (id<HJRequestAccessory> accessory in self.requestAccessories) {
-        if ([accessory respondsToSelector:@selector(requestWillStop:)]) {
-            [accessory requestWillStop:self];
-        }
-    }
-}
-
-- (void)toggleAccessoriesDidStopCallBack {
-    for (id<HJRequestAccessory> accessory in self.requestAccessories) {
-        if ([accessory respondsToSelector:@selector(requestDidStop:)]) {
-            [accessory requestDidStop:self];
-        }
-    }
-}
-
-@end
-
-
-@implementation HJChainRequest (RequestAccessory)
-
-- (void)toggleAccessoriesWillStartCallBack {
-    for (id<HJRequestAccessory> accessory in self.requestAccessories) {
-        if ([accessory respondsToSelector:@selector(requestWillStart:)]) {
-            [accessory requestWillStart:self];
-        }
-    }
-}
-
-- (void)toggleAccessoriesWillStopCallBack {
-    for (id<HJRequestAccessory> accessory in self.requestAccessories) {
-        if ([accessory respondsToSelector:@selector(requestWillStop:)]) {
-            [accessory requestWillStop:self];
-        }
-    }
-}
-
-- (void)toggleAccessoriesDidStopCallBack {
-    for (id<HJRequestAccessory> accessory in self.requestAccessories) {
-        if ([accessory respondsToSelector:@selector(requestDidStop:)]) {
-            [accessory requestDidStop:self];
-        }
-    }
-}
-
-@end

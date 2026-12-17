@@ -9,24 +9,163 @@
 #import "HJCoreRequest.h"
 #import "HJNetworkAgent.h"
 #import "HJNetworkPrivate.h"
+#import <objc/runtime.h>
+#import <os/lock.h>
 
-NSString *const HJRequestValidationErrorDomain = @"com.hj.request.validation";
+NSErrorDomain const HJRequestValidationErrorDomain = @"com.hj.request.validation";
 
-@interface HJCoreRequest ()
-@property (nonatomic, strong, readwrite) NSURLSessionTask *requestTask;
-@property (nonatomic, strong, readwrite) NSData *responseData;
-@property (nonatomic, strong, readwrite) id responseJSONObject;
-@property (nonatomic, strong, readwrite) id responseObject;
-@property (nonatomic, strong, readwrite) NSString *responseString;
-@property (nonatomic, strong, readwrite) NSError *error;
+@implementation HJRequestResult
+
+- (HJRequestResult *)copyWithoutLoadedAnswer {
+    HJRequestResult *copy = [HJRequestResult new];
+    copy.task = self.task;
+    copy.data = self.data;
+    copy.string = self.string;
+    copy.JSONObject = self.JSONObject;
+    copy.object = self.object;
+    copy.error = self.error;
+    copy.cached = self.isCached;
+    return copy;
+}
+
 @end
 
-@implementation HJCoreRequest
+/// See performWithResult:block:
+@interface HJRequestResultOfThread : NSObject
+@property (nonatomic, strong) HJCoreRequest *request;
+@property (nonatomic, strong) HJRequestResult *result;
+/// nil once the run has ended
+@property (nonatomic, strong) id run;
+/// The one before, if a method of the app has led to another one
+@property (nonatomic, strong) HJRequestResultOfThread *outer;
+@end
+
+@implementation HJRequestResultOfThread
+@end
+
+static NSString *const HJResultOfThreadKey = @"com.hj.request.result";
+
+@interface HJCoreRequest ()
+@property (atomic, strong) HJRequestResult *result;
+@property (atomic, strong, readwrite) NSURLSessionTask *currentTask;
+@property (atomic, strong, readwrite) id currentRun;
+@property (nonatomic, strong) id startedRun;
+@property (atomic, weak) HJNetworkAgent *runningAgent;
+@property (atomic, assign) BOOL stopped;
+@end
+
+@implementation HJCoreRequest {
+    /// Changes of the run: started again on one thread while another one has just made the task. Zero is unlocked.
+    os_unfair_lock _runLock;
+    /// Counts the runs: unlike currentRun it stays the same when a run gets its task
+    NSUInteger _runCount;
+    /// The current run has replaced the target file, guarded by _runLock.
+    BOOL _downloadCommitted;
+    /// Of the batches and chains that wait for this request, guarded by _runLock
+    NSMutableArray<HJGroupCompletionBlock> *_groupCompletions;
+    /// Count the changes of delegate and of loadMore, guarded by _runLock: `stop` only clears what nobody set since
+    NSUInteger _delegateCount;
+    NSUInteger _loadMoreCount;
+}
+
+@synthesize delegate = _delegate;
+@synthesize loadMore = _loadMore;
+
+- (void)setDelegate:(id<HJRequestDelegate>)delegate {
+    os_unfair_lock_lock(&_runLock);
+    _delegate = delegate;
+    _delegateCount++;
+    os_unfair_lock_unlock(&_runLock);
+}
+
+- (id<HJRequestDelegate>)delegate {
+    os_unfair_lock_lock(&_runLock);
+    id<HJRequestDelegate> delegate = _delegate;
+    os_unfair_lock_unlock(&_runLock);
+    return delegate;
+}
+
+- (void)setLoadMore:(BOOL)loadMore {
+    os_unfair_lock_lock(&_runLock);
+    _loadMore = loadMore;
+    _loadMoreCount++;
+    os_unfair_lock_unlock(&_runLock);
+}
+
+- (BOOL)isLoadMore {
+    os_unfair_lock_lock(&_runLock);
+    BOOL loadMore = _loadMore;
+    os_unfair_lock_unlock(&_runLock);
+    return loadMore;
+}
 
 #pragma mark - Request and Response Information
 
 - (void)dealloc {
     if (self.debugLogEnabled) HJLog(nil, @"Dealloc Request: %@", self);
+}
+
+- (void)performWithResult:(HJRequestResult *)result block:(NS_NOESCAPE dispatch_block_t)block {
+    [self performWithResult:result run:nil block:block];
+}
+
+- (void)performWithResult:(HJRequestResult *)result run:(id)run block:(NS_NOESCAPE dispatch_block_t)block {
+    NSMutableDictionary *threadDictionary = NSThread.currentThread.threadDictionary;
+    HJRequestResultOfThread *entry = [HJRequestResultOfThread new];
+    entry.request = self;
+    entry.result = result;
+    entry.run = run;
+    entry.outer = threadDictionary[HJResultOfThreadKey];
+    threadDictionary[HJResultOfThreadKey] = entry;
+    block();
+    threadDictionary[HJResultOfThreadKey] = entry.outer;
+}
+
+- (HJRequestResult *)resultOfThread {
+    HJRequestResultOfThread *entry = NSThread.currentThread.threadDictionary[HJResultOfThreadKey];
+    while (entry && entry.request != self) entry = entry.outer;
+    return entry.result;
+}
+
+/// The run whose answer this thread is looking at
+- (id)runOfThread {
+    HJRequestResultOfThread *entry = NSThread.currentThread.threadDictionary[HJResultOfThreadKey];
+    while (entry && !(entry.request == self && entry.run)) entry = entry.outer;
+    return entry.run;
+}
+
+- (HJRequestResult *)visibleResult {
+    return [self resultOfThread] ?: self.result;
+}
+
+- (HJRequestResult *)visibleContent {
+    HJRequestResult *result = [self visibleResult];
+    return result.loadedAnswer ?: result;
+}
+
+- (NSData *)responseData {
+    return [self visibleContent].data;
+}
+
+- (NSString *)responseString {
+    return [self visibleContent].string;
+}
+
+- (id)responseJSONObject {
+    return [self visibleContent].JSONObject;
+}
+
+- (id)responseObject {
+    return [self visibleContent].object;
+}
+
+- (NSError *)error {
+    return [self visibleResult].error;
+}
+
+- (NSURLSessionTask *)requestTask {
+    HJRequestResult *result = [self resultOfThread];
+    return result ? result.task : self.currentTask;
 }
 
 - (NSHTTPURLResponse *)response {
@@ -50,17 +189,15 @@ NSString *const HJRequestValidationErrorDomain = @"com.hj.request.validation";
 }
 
 - (BOOL)isCancelled {
-    if (!self.requestTask) {
-        return NO;
-    }
-    return self.requestTask.state == NSURLSessionTaskStateCanceling;
+    NSURLSessionTask *task = self.requestTask;
+    if (task) return task.state == NSURLSessionTaskStateCanceling;
+    return self.currentRun != nil && self.stopped;  // the cache is read
 }
 
 - (BOOL)isExecuting {
-    if (!self.requestTask) {
-        return NO;
-    }
-    return self.requestTask.state == NSURLSessionTaskStateRunning;
+    NSURLSessionTask *task = self.requestTask;
+    if (task) return task.state == NSURLSessionTaskStateRunning;
+    return self.currentRun != nil && !self.stopped;  // the cache is read
 }
 
 #pragma mark - Request Configuration
@@ -88,16 +225,215 @@ NSString *const HJRequestValidationErrorDomain = @"com.hj.request.validation";
 #pragma mark - Request Action
 
 - (void)start {
-    [self toggleAccessoriesWillStartCallBack];
-    [[HJNetworkAgent sharedAgent] addRequest:self];
+    id run = [NSObject new];
+    [self beginRun:run];
+    HJNotifyAccessories(self.requestAccessories, @selector(requestWillStart:), self);
+    if (self.currentRun != run) return;  // started again by an accessory
+    self.startedRun = run;
+    [self.networkAgent addRequest:self];
 }
 
 - (void)stop {
-    [self toggleAccessoriesWillStopCallBack];
-    self.loadMore = NO;
-    self.delegate = nil;
-    [[HJNetworkAgent sharedAgent] cancelRequest:self];
-    [self toggleAccessoriesDidStopCallBack];
+    [self stopRunNumber:0 isCurrent:YES task:nil];
+}
+
+/// Stops this run, or the current one. Only cancels `task` if the request was started again since then.
+- (void)stopRunNumber:(NSUInteger)number isCurrent:(BOOL)isCurrent task:(NSURLSessionTask *)oldTask {
+    id runOfThread = isCurrent ? [self runOfThread] : nil;
+    os_unfair_lock_lock(&_runLock);
+    // A method of the app can still look at the answer of a run that was stopped or replaced meanwhile
+    if (runOfThread && (self.currentRun != runOfThread || self.stopped)) {
+        os_unfair_lock_unlock(&_runLock);
+        return;
+    }
+    if (isCurrent) number = _runCount;
+    BOOL same = _runCount == number;
+    if (same && self.currentRun && _downloadCommitted) {
+        os_unfair_lock_unlock(&_runLock);
+        return;
+    }
+    BOOL running = same && self.currentRun != nil && !self.stopped;
+    if (running) self.stopped = YES;
+    NSURLSessionTask *task = same ? self.currentTask : oldTask;
+    HJNetworkAgent *agent = self.runningAgent;
+    NSUInteger delegateCount = _delegateCount;
+    NSUInteger loadMoreCount = _loadMoreCount;
+    os_unfair_lock_unlock(&_runLock);
+    if (!same) {
+        // Started again: the new run goes on
+        [agent cancelTask:task ofRequest:self];
+        return;
+    }
+
+    if (running) HJNotifyAccessories(self.requestAccessories, @selector(requestWillStop:), self);
+    // An accessory or another thread can have started it again or set them for the next run: the agent compares the
+    // run again
+    os_unfair_lock_lock(&_runLock);
+    if (_runCount == number) {
+        if (_loadMoreCount == loadMoreCount) _loadMore = NO;
+        if (_delegateCount == delegateCount) _delegate = nil;
+    }
+    os_unfair_lock_unlock(&_runLock);
+    [agent cancelRunNumber:number ofRequest:self task:task];
+    if (running) HJNotifyAccessories(self.requestAccessories, @selector(requestDidStop:), self);
+}
+
+- (BOOL)isRunNumber:(NSUInteger)number {
+    os_unfair_lock_lock(&_runLock);
+    BOOL same = _runCount == number;
+    os_unfair_lock_unlock(&_runLock);
+    return same;
+}
+
+- (BOOL)isRunNumber:(NSUInteger)number task:(NSURLSessionTask **)task run:(id *)run {
+    os_unfair_lock_lock(&_runLock);
+    BOOL same = _runCount == number;
+    if (same) {
+        *task = self.currentTask;
+        *run = self.currentRun;
+    }
+    os_unfair_lock_unlock(&_runLock);
+    return same;
+}
+
+- (dispatch_block_t)blockToStopRun:(id)run {
+    os_unfair_lock_lock(&_runLock);
+    BOOL current = self.currentRun == run;
+    dispatch_block_t block = current ? [self lockedBlockToStopCurrentRun] : nil;
+    os_unfair_lock_unlock(&_runLock);
+    return block;
+}
+
+- (dispatch_block_t)blockToStopCurrentRun {
+    os_unfair_lock_lock(&_runLock);
+    dispatch_block_t block = [self lockedBlockToStopCurrentRun];
+    os_unfair_lock_unlock(&_runLock);
+    return block;
+}
+
+/// Called with _runLock
+- (dispatch_block_t)lockedBlockToStopCurrentRun {
+    NSUInteger number = _runCount;
+    NSURLSessionTask *task = self.currentTask;
+    // `stop` of a subclass has to be called, without knowing the run
+    IMP stop = [self methodForSelector:@selector(stop)];
+    BOOL isOverridden = stop != class_getMethodImplementation(HJCoreRequest.class, @selector(stop));
+    return ^{
+        if (isOverridden && [self isRunNumber:number]) {
+            [self stop];
+        } else {
+            [self stopRunNumber:number isCurrent:NO task:task];
+        }
+    };
+}
+
+- (void)beginRun:(id)run {
+    os_unfair_lock_lock(&_runLock);
+    self.currentTask = nil;
+    self.currentRun = run;
+    _runCount++;
+    _downloadCommitted = NO;
+    self.stopped = NO;
+    os_unfair_lock_unlock(&_runLock);
+}
+
+- (BOOL)continueRun:(id)run withTask:(NSURLSessionTask *)task {
+    os_unfair_lock_lock(&_runLock);
+    BOOL current = self.currentRun == run;
+    if (current) {
+        self.currentTask = task;
+        self.currentRun = task;
+    }
+    os_unfair_lock_unlock(&_runLock);
+    return current;
+}
+
+- (void)setResult:(HJRequestResult *)result ofRun:(id)run {
+    os_unfair_lock_lock(&_runLock);
+    if (self.currentRun == run) self.result = result;
+    os_unfair_lock_unlock(&_runLock);
+}
+
+- (BOOL)commitDownloadForRun:(id)run block:(NS_NOESCAPE BOOL (^)(void))block {
+    os_unfair_lock_lock(&_runLock);
+    BOOL current = self.currentRun == run && !self.stopped;
+    if (current) _downloadCommitted = block();
+    os_unfair_lock_unlock(&_runLock);
+    return current;
+}
+
+- (void)addGroupCompletion:(HJGroupCompletionBlock)block {
+    os_unfair_lock_lock(&_runLock);
+    if (!_groupCompletions) _groupCompletions = [NSMutableArray array];
+    [_groupCompletions addObject:[block copy]];
+    os_unfair_lock_unlock(&_runLock);
+}
+
+- (void)finishRun:(id)run succeed:(BOOL)succeed {
+    NSAssert(NSThread.isMainThread, @"callbacks belong on the main queue");
+    os_unfair_lock_lock(&_runLock);
+    BOOL current = self.currentRun == run;
+    BOOL stopped = self.stopped;
+    NSUInteger count = _runCount;
+    HJRequestResult *result = self.result;
+    NSArray<HJGroupCompletionBlock> *groupCompletions = nil;
+    if (current) {
+        self.currentRun = nil;
+        groupCompletions = _groupCompletions;
+        _groupCompletions = nil;
+    }
+    os_unfair_lock_unlock(&_runLock);
+    if (!current) return;
+    
+    if (stopped && !(result.error.code == NSURLErrorCancelled && [result.error.domain isEqualToString:NSURLErrorDomain])) {
+        // The answer was there already, but nobody wants it any more: as `stop` says, it ends as cancelled
+        NSError *underlying = succeed ? nil : result.error;
+        succeed = NO;
+        result.error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled
+                                       userInfo:underlying ? @{ NSUnderlyingErrorKey: underlying } : nil];
+    }
+    
+    // Cleared before any method of the app is called: this breaks the retain cycle, and each of them can start the
+    // request again with new blocks, which belong to the new run.
+    HJRequestCompletionBlock completion = succeed ? self.successCompletionBlock : self.failureCompletionBlock;
+    self.resumableDownloadProgressBlock = nil;
+    [self clearCompletionBlock];
+    id<HJRequestDelegate> lastDelegate = self.delegate;
+    
+    // Once the request was started again, the others still get the answer of this run
+    void (^report)(dispatch_block_t) = ^(dispatch_block_t block) {
+        os_unfair_lock_lock(&self->_runLock);
+        BOOL startedAgain = self->_runCount != count;
+        os_unfair_lock_unlock(&self->_runLock);
+        if (startedAgain && result) {
+            [self performWithResult:result block:block];
+        } else {
+            block();
+        }
+    };
+
+    if (!stopped) HJNotifyAccessories(self.requestAccessories, @selector(requestWillStop:), self);
+    report(^{
+        if (succeed) {
+            [self requestCompleteFilter];
+        } else {
+            [self requestFailedFilter];
+        }
+    });
+
+    // nil if it was removed meanwhile. A stopped run tells no delegate, also not one set for the next run.
+    id<HJRequestDelegate> delegate = !stopped && self.delegate ? lastDelegate : nil;
+    report(^{
+        if (succeed) {
+            if ([delegate respondsToSelector:@selector(requestFinished:)]) [delegate requestFinished:self];
+        } else {
+            if ([delegate respondsToSelector:@selector(requestFailed:)]) [delegate requestFailed:self];
+        }
+    });
+    for (HJGroupCompletionBlock groupCompletion in groupCompletions) report(^{ groupCompletion(self, succeed); });
+    if (completion) report(^{ completion(self); });
+    
+    if (!stopped) HJNotifyAccessories(self.requestAccessories, @selector(requestDidStop:), self);
 }
 
 - (void)startWithCompletionBlockWithSuccess:(HJRequestCompletionBlock)success
@@ -114,6 +450,14 @@ NSString *const HJRequestValidationErrorDomain = @"com.hj.request.validation";
 }
 
 #pragma mark - Subclass Override
+
+- (HJNetworkAgent *)networkAgent {
+    return _networkAgent ?: [[[self class] agentClass] sharedAgent];
+}
+
++ (Class)agentClass {
+    return [HJNetworkAgent class];
+}
 
 - (void)requestCompletePreprocessor {
 }
@@ -210,7 +554,7 @@ NSString *const HJRequestValidationErrorDomain = @"com.hj.request.validation";
 
 /// Custom
 - (BOOL)customErrorValidator:(NSError * _Nullable __autoreleasing *)error {
-    *error = nil;
+    if (error) *error = nil;
     return NO;
 }
 

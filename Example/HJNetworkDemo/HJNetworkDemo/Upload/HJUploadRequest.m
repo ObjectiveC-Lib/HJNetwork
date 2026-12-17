@@ -12,10 +12,6 @@
     HJUploadInputStream * _inputStream;
 }
 
-- (void)dealloc {
-    NSLog(@"HJUploadRequest_dealloc");
-}
-
 - (instancetype)initWithFragment:(nullable HJUploadFileFragment *)fragment {
     self = [super init];
     if (self) {
@@ -32,7 +28,7 @@
 }
 
 - (NSString *)requestUrl {
-    return @"anything";
+    return @"delay/1"; // answers after 1 second, so that there is time to cancel
 }
 
 - (AFConstructingBlock)constructingBodyBlock {
@@ -44,7 +40,7 @@
             [formData appendPartWithFileURL:URL
                                        name:name
                                    fileName:name
-                                   mimeType:HJUploadContentTypeForPathExtension(self->_fragment.block.absolutePath)
+                                   mimeType:HJUploadContentTypeForPathExtension(name.pathExtension)
                                       error:&error];
             if (error) {
                 NSLog(@"appendPartWithFileURL_error = %@", error);
@@ -54,13 +50,13 @@
                                            name:name
                                        fileName:name
                                          length:self->_fragment.cryptoEnable?self->_fragment.cryptoSize:self->_fragment.size
-                                       mimeType:HJUploadContentTypeForPathExtension(self->_fragment.block.absolutePath)];
+                                       mimeType:HJUploadContentTypeForPathExtension(name.pathExtension)];
         } else {
             NSData *data = [self->_fragment fetchData];
             [formData appendPartWithFileData:data
                                         name:name
                                     fileName:name
-                                    mimeType:HJUploadContentTypeForPathExtension(self->_fragment.block.absolutePath)];
+                                    mimeType:HJUploadContentTypeForPathExtension(name.pathExtension)];
         }
     };
 }

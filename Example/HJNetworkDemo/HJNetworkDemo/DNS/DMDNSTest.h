@@ -6,16 +6,17 @@
 //
 
 #import <Foundation/Foundation.h>
-#import <HJNetwork/HJNetwork.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
 @interface DMDNSTest : NSObject
 
-+ (void)setDefaultDNS;
-+ (void)resolveURL;
-+ (void)negative;
-+ (void)positive;
+/// The address and the Host header for https://map.aaa.com
++ (NSString *)resolveURL;
+/// Reports the last address as not reachable, so that the next one is used
++ (NSString *)negative;
+/// Reports that it works again
++ (NSString *)positive;
 
 @end
 

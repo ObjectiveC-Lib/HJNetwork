@@ -6,6 +6,8 @@
 //  Copyright © 2022 HJNetwork. All rights reserved.
 //
 
+/// Internal, not a public header.
+
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN

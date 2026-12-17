@@ -8,11 +8,42 @@
 
 #import "HJNetworkMetrics.h"
 
+@interface HJNetworkMetrics ()
+@property (nonatomic, copy, nullable) NSString *http_method;
+@property (nonatomic, copy, nullable) NSString *protocol_name;
+@property (nonatomic, assign) NSInteger status_code;
+@property (nonatomic, copy, nullable) NSString *req_url;
+@property (nonatomic, copy, nullable) NSString *req_params;
+@property (nonatomic, copy, nullable) NSDictionary *req_headers;
+@property (nonatomic, assign) int64_t req_header_byte;
+@property (nonatomic, assign) int64_t req_body_byte;
+@property (nonatomic, copy, nullable) NSDictionary *res_headers;
+@property (nonatomic, assign) int64_t res_header_byte;
+@property (nonatomic, assign) int64_t res_body_byte;
+@property (nonatomic, assign) BOOL proxy_connection;
+@property (nonatomic, assign) BOOL cellular;
+@property (nonatomic, copy, nullable) NSString *local_ip;
+@property (nonatomic, assign) NSInteger local_port;
+@property (nonatomic, copy, nullable) NSString *remote_ip;
+@property (nonatomic, assign) NSInteger remote_port;
+@property (nonatomic, assign) int64_t dns_time;
+@property (nonatomic, assign) int64_t tcp_time;
+@property (nonatomic, assign) int64_t ssl_time;
+@property (nonatomic, assign) int64_t req_time;
+@property (nonatomic, assign) int64_t res_time;
+@property (nonatomic, assign) int64_t req_total_time;
+@end
+
+/// 0 if the step did not take place, for example connecting when the connection was used before
+static int64_t HJMilliseconds(NSDate *start, NSDate *end) {
+    return start && end ? ceil([end timeIntervalSinceDate:start] * 1000) : 0;
+}
+
 @implementation HJNetworkMetrics
 
 - (instancetype)initWithMetrics:(NSURLSessionTaskMetrics *)metrics
                         session:(NSURLSession *)session
-                           task:(NSURLSessionTask *)task API_AVAILABLE(macosx(10.12), ios(10.0), watchos(3.0), tvos(10.0)) {
+                           task:(NSURLSessionTask *)task {
     self = [super init];
     if (self) {
         [self setupMetrics:metrics session:session task:task];
@@ -22,68 +53,42 @@
 
 - (void)setupMetrics:(NSURLSessionTaskMetrics *)metrics
              session:(NSURLSession *)session
-                task:(NSURLSessionTask *)task API_AVAILABLE(macosx(10.12), ios(10.0), watchos(3.0), tvos(10.0)) {
-    __weak __typeof(self)weakSelf = self;
-    
+                task:(NSURLSessionTask *)task {
     [metrics.transactionMetrics enumerateObjectsUsingBlock:^(NSURLSessionTaskTransactionMetrics * _Nonnull obj, NSUInteger idx, BOOL * _Nonnull stop) {
         if (obj.resourceFetchType == NSURLSessionTaskMetricsResourceFetchTypeNetworkLoad) {
-            weakSelf.req_url = [obj.request.URL absoluteString];
-            weakSelf.req_params = [obj.request.URL parameterString];
-            weakSelf.req_headers = obj.request.allHTTPHeaderFields;
+            self.req_url = [obj.request.URL absoluteString];
+            self.req_params = [obj.request.URL query];
+            self.req_headers = obj.request.allHTTPHeaderFields;
             
-            if (@available(iOS 13.0, *)) {
-                weakSelf.req_header_byte = obj.countOfRequestHeaderBytesSent;
-                weakSelf.req_body_byte = obj.countOfRequestBodyBytesSent;
-                
-                weakSelf.res_header_byte = obj.countOfResponseHeaderBytesReceived;
-                weakSelf.res_body_byte = obj.countOfResponseBodyBytesReceived;
-            }
+            self.req_header_byte = obj.countOfRequestHeaderBytesSent;
+            self.req_body_byte = obj.countOfRequestBodyBytesSent;
             
-            if (@available(iOS 13.0, *)) {
-                weakSelf.local_ip = obj.localAddress;
-                weakSelf.local_port = obj.localPort.integerValue;
-                
-                weakSelf.remote_ip = obj.remoteAddress;
-                weakSelf.remote_port = obj.remotePort.integerValue;
-            }
+            self.res_header_byte = obj.countOfResponseHeaderBytesReceived;
+            self.res_body_byte = obj.countOfResponseBodyBytesReceived;
             
-            if (@available(iOS 13.0, *)) {
-                weakSelf.cellular = obj.cellular;
-            }
+            self.local_ip = obj.localAddress;
+            self.local_port = obj.localPort.integerValue;
+            
+            self.remote_ip = obj.remoteAddress;
+            self.remote_port = obj.remotePort.integerValue;
+            
+            self.cellular = obj.cellular;
             
             NSHTTPURLResponse *response = (NSHTTPURLResponse *)obj.response;
-            if ([response isKindOfClass:NSHTTPURLResponse.class]) {
-                weakSelf.res_headers = response.allHeaderFields;
-                weakSelf.status_code = response.statusCode;
-            }
+            BOOL isHTTP = [response isKindOfClass:NSHTTPURLResponse.class];
+            self.res_headers = isHTTP ? response.allHeaderFields : nil;
+            self.status_code = isHTTP ? response.statusCode : 0;
             
-            weakSelf.http_method = obj.request.HTTPMethod;
-            weakSelf.protocol_name = obj.networkProtocolName;
-            weakSelf.proxy_connection = obj.proxyConnection;
+            self.http_method = obj.request.HTTPMethod;
+            self.protocol_name = obj.networkProtocolName;
+            self.proxy_connection = obj.proxyConnection;
             
-            if (obj.domainLookupStartDate && obj.domainLookupEndDate) {
-                weakSelf.dns_time = ceil([obj.domainLookupEndDate timeIntervalSinceDate:obj.domainLookupStartDate] * 1000);
-            }
-            
-            if (obj.connectStartDate && obj.connectEndDate) {
-                weakSelf.tcp_time = ceil([obj.connectEndDate timeIntervalSinceDate:obj.connectStartDate] * 1000);
-            }
-            
-            if (obj.secureConnectionStartDate && obj.secureConnectionEndDate) {
-                weakSelf.ssl_time = ceil([obj.secureConnectionEndDate timeIntervalSinceDate:obj.secureConnectionStartDate] * 1000);
-            }
-            
-            if (obj.requestStartDate && obj.requestEndDate) {
-                weakSelf.req_time = ceil([obj.requestEndDate timeIntervalSinceDate:obj.requestStartDate] * 1000);
-            }
-            
-            if (obj.responseStartDate && obj.responseEndDate) {
-                weakSelf.res_time = ceil([obj.responseEndDate timeIntervalSinceDate:obj.responseStartDate] * 1000);
-            }
-            
-            if (obj.fetchStartDate && obj.responseEndDate) {
-                weakSelf.req_total_time = ceil([obj.responseEndDate timeIntervalSinceDate:obj.fetchStartDate] * 1000);
-            }
+            self.dns_time = HJMilliseconds(obj.domainLookupStartDate, obj.domainLookupEndDate);
+            self.tcp_time = HJMilliseconds(obj.connectStartDate, obj.connectEndDate);
+            self.ssl_time = HJMilliseconds(obj.secureConnectionStartDate, obj.secureConnectionEndDate);
+            self.req_time = HJMilliseconds(obj.requestStartDate, obj.requestEndDate);
+            self.res_time = HJMilliseconds(obj.responseStartDate, obj.responseEndDate);
+            self.req_total_time = HJMilliseconds(obj.fetchStartDate, obj.responseEndDate);
         }
     }];
 }

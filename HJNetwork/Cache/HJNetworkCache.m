@@ -7,27 +7,71 @@
 //
 
 #import "HJNetworkCache.h"
-
-#ifndef NSFoundationVersionNumber_iOS_8_0
-#define NSFoundationVersionNumber_With_QoS_Available 1140.11
+#if __has_include(<HJCache/HJCache.h>)
+#import <HJCache/HJCache.h>
 #else
-#define NSFoundationVersionNumber_With_QoS_Available NSFoundationVersionNumber_iOS_8_0
+#import "HJCache.h"
 #endif
+#if __has_include(<HJNetwork/HJNetworkLog.h>)
+#import <HJNetwork/HJNetworkLog.h>
+#else
+#import "HJNetworkLog.h"
+#endif
+#import <sys/param.h>
 
-static dispatch_queue_t HJRequest_cache_writing_queue() {
-    static dispatch_queue_t queue;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        dispatch_queue_attr_t attr = DISPATCH_QUEUE_SERIAL;
-        if (NSFoundationVersionNumber >= NSFoundationVersionNumber_With_QoS_Available) {
-            attr = dispatch_queue_attr_make_with_qos_class(attr, QOS_CLASS_BACKGROUND, 0);
-        }
-        queue = dispatch_queue_create("com.hj.hjrequest.caching", attr);
-    });
-    return queue;
+static const NSUInteger kHJMemoryCostLimit = 20 << 20;
+static const NSUInteger kHJExtensionMemoryCostLimit = 2 << 20;
+static const NSUInteger kHJMemoryCountLimit = 1000;
+
+static dispatch_queue_t HJNetworkCacheCallbackQueue(void) {
+    return dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
 }
 
-@implementation HJNetworkCache
+/// The same for all paths to one folder, also through links. The folder is made first: before, there is nothing to resolve.
+static NSString *HJFolderKey(NSString *path) {
+    char real[PATH_MAX];
+    [NSFileManager.defaultManager createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:nil];
+    if (!realpath(path.fileSystemRepresentation, real)) return path;   // HJCache fails too, and says why
+    return [NSFileManager.defaultManager stringWithFileSystemRepresentation:real length:strlen(real)];
+}
+
+/// What is stored for a key; immutable.
+@interface HJNetworkCacheEntry : NSObject
+@property (nonatomic, strong, readonly, nullable) id<NSCoding> object;
+@property (nonatomic, strong, readonly, nullable) NSData *extendedData;  // archived
+@end
+
+@implementation HJNetworkCacheEntry
+
+- (instancetype)initWithObject:(nullable id<NSCoding>)object extendedData:(nullable NSData *)extendedData {
+    self = [super init];
+    if (self) {
+        _object = object;
+        _extendedData = extendedData;
+    }
+    return self;
+}
+
+@end
+
+@interface HJNetworkCache ()
+@property (nonatomic, strong, readonly) HJMemoryCache *memoryCache;
+@property (nonatomic, strong, readonly) HJDiskCache *diskCache;
+@end
+
+@implementation HJNetworkCache {
+    /// Memory and disk. With several processes it knows what the others have changed since it was read.
+    HJCommonCache *_cache;
+    /// Makes a change and its place in the disk queue one step. Never held while waiting for the disk.
+    NSLock *_lock;
+    /// The last change of each key that has not reached the disk, an entry without object for a removed key.
+    /// Together with the clears below it lets a read answer without waiting for the disk queue.
+    NSMutableDictionary<NSString *, HJNetworkCacheEntry *> *_pendingChanges;
+    /// How often the disk still has to be cleared. Until then its content does not count.
+    NSUInteger _pendingClears;
+    /// The changes of the disk, in the order they were asked for. An instance stays alive until its work is done.
+    dispatch_queue_t _diskQueue;
+}
 
 #pragma mark - Initializer
 
@@ -35,37 +79,66 @@ static dispatch_queue_t HJRequest_cache_writing_queue() {
     static HJNetworkCache *instance = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        NSString *cachePath = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory,
-                                                                   NSUserDomainMask, YES) firstObject];
-        cachePath = [cachePath stringByAppendingPathComponent:@"HJNetworkCache"];
-        instance = [[self alloc] initWithPath:cachePath];
+        NSString *cachePath = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
+        instance = [self cacheWithPath:[cachePath stringByAppendingPathComponent:@"HJNetworkCache"]];
     });
     return instance;
 }
 
-- (nullable instancetype)initWithPath:(NSString *)path {
++ (HJNetworkCache *)cacheWithPath:(NSString *)path {
+    return [self cacheWithPath:path multiProcess:NO];
+}
+
++ (HJNetworkCache *)cacheWithPath:(NSString *)path multiProcess:(BOOL)multiProcess {
     if (path.length == 0) return nil;
+    path = path.stringByStandardizingPath;
+    NSString *key = HJFolderKey(path);
     
-    HJDiskCache *diskCache = [[HJDiskCache alloc] initWithPath:path inlineThreshold:0];
-    if (!diskCache) return nil;
-    
-    NSString *name = [path lastPathComponent];
-    HJMemoryCache *memoryCache = [HJMemoryCache new];
-    memoryCache.name = name;
-    memoryCache.shouldRemoveAllObjectsOnMemoryWarning = YES;
-    memoryCache.shouldRemoveAllObjectsWhenEnteringBackground = YES;
-    memoryCache.countLimit = NSUIntegerMax;
-    memoryCache.costLimit = NSUIntegerMax;
-    memoryCache.ageLimit = 12 * 60 * 60;
+    // Two instances on one path would not see each other's changes in memory
+    static NSMapTable<NSString *, HJNetworkCache *> *instances;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instances = [NSMapTable strongToWeakObjectsMapTable];
+    });
+    @synchronized (instances) {
+        HJNetworkCache *cache = [instances objectForKey:key];
+        if (!cache) {
+            cache = [[HJNetworkCache alloc] initWithPath:path multiProcess:multiProcess];
+            if (cache) [instances setObject:cache forKey:key];
+        }
+        // The other processes would not learn of its changes
+        return multiProcess && !cache.diskCache.multiProcess ? nil : cache;
+    }
+}
+
+- (nullable instancetype)initWithPath:(NSString *)path multiProcess:(BOOL)multiProcess {
+    HJCommonCache *cache = [[HJCommonCache alloc] initWithPath:path threshold:0 multiProcess:multiProcess];
+    if (!cache) return nil;
     
     self = [super init];
-    
-    _name = name;
-    _diskCache = diskCache;
-    _memoryCache = memoryCache;
-    
-    [self addDoNotBackupAttribute:path];
-    
+    if (self) {
+        _lock = [NSLock new];
+        _pendingChanges = [NSMutableDictionary dictionary];
+        _name = [path lastPathComponent];
+        
+        // A thread that waits for the queue raises its priority meanwhile
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        attr = dispatch_queue_attr_make_with_autorelease_frequency(attr, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+        _diskQueue = dispatch_queue_create("com.hj.hjrequest.caching", attr);
+        
+        _cache = cache;
+        _diskCache = cache.diskCache;
+        _memoryCache = cache.memoryCache;
+        _memoryCache.shouldRemoveAllObjectsOnMemoryWarning = YES;
+        _memoryCache.shouldRemoveAllObjectsWhenEnteringBackground = YES;
+        _memoryCache.countLimit = kHJMemoryCountLimit;
+        // The system ends an app extension that uses more than its small share of the memory
+        BOOL isExtension = [NSBundle.mainBundle.bundlePath hasSuffix:@".appex"];
+        _memoryCache.costLimit = isExtension ? kHJExtensionMemoryCostLimit : kHJMemoryCostLimit;
+        _memoryCache.ageLimit = 12 * 60 * 60;
+        
+        [self addDoNotBackupAttribute:path];
+    }
     return self;
 }
 
@@ -74,137 +147,217 @@ static dispatch_queue_t HJRequest_cache_writing_queue() {
     NSError *error = nil;
     [url setResourceValue:[NSNumber numberWithBool:YES] forKey:NSURLIsExcludedFromBackupKey error:&error];
     if (error) {
-        NSLog(@"HJNetworkCache: Error to set do not backup attribute, error = %@", error);
+        HJLog(nil, @"Cache: cannot exclude %@ from the backup, error = %@", path, error);
     }
+}
+
+#pragma mark - Limits
+
+- (NSUInteger)memoryCostLimit { return _memoryCache.costLimit; }
+- (void)setMemoryCostLimit:(NSUInteger)limit { _memoryCache.costLimit = limit; }
+
+- (NSUInteger)memoryCountLimit { return _memoryCache.countLimit; }
+- (void)setMemoryCountLimit:(NSUInteger)limit { _memoryCache.countLimit = limit; }
+
+- (NSUInteger)diskCostLimit { return _diskCache.costLimit; }
+- (void)setDiskCostLimit:(NSUInteger)limit { _diskCache.costLimit = limit; }
+
+#pragma mark - Entries
+
+/// Reads find the change from now on, memory and disk have it in turn. entry without object: removes the key.
+- (void)changeKey:(NSString *)key to:(HJNetworkCacheEntry *)entry completion:(nullable dispatch_block_t)completion {
+    key = [key copy];
+    [_lock lock];
+    _pendingChanges[key] = entry;
+    dispatch_async(_diskQueue, ^{
+        [self->_cache storeObject:entry.object forKey:key extendedData:entry.extendedData];
+        [self->_lock lock];
+        if (self->_pendingChanges[key] == entry) [self->_pendingChanges removeObjectForKey:key];
+        [self->_lock unlock];
+        if (completion) completion();
+    });
+    [_lock unlock];
+}
+
+/// Reads find nothing from now on, the block clears memory and disk in turn.
+- (void)clearWithBlock:(dispatch_block_t)block {
+    [_lock lock];
+    _pendingClears += 1;
+    [_pendingChanges removeAllObjects];
+    dispatch_async(_diskQueue, ^{
+        block();
+        [self->_lock lock];
+        self->_pendingClears -= 1;
+        [self->_lock unlock];
+    });
+    [_lock unlock];
+}
+
+/// Waits for the disk work asked for so far
+- (void)waitForDisk {
+    dispatch_sync(_diskQueue, ^{});
+}
+
+/// What the changes on their way to the disk say about the key. NO: ask the cache.
+- (BOOL)findPendingEntry:(HJNetworkCacheEntry **)entry forKey:(NSString *)key {
+    [_lock lock];
+    HJNetworkCacheEntry *pending = _pendingChanges[key];
+    BOOL cleared = _pendingClears > 0;
+    [_lock unlock];
+    *entry = pending.object ? pending : nil;
+    return pending || cleared;
+}
+
+- (HJNetworkCacheEntry *)entryForKey:(NSString *)key {
+    if (!key) return nil;
+    
+    HJNetworkCacheEntry *entry = nil;
+    if ([self findPendingEntry:&entry forKey:key]) return entry;
+    // On the thread of the caller: reads do not wait for the writes in the queue. A damaged file is removed.
+    NSData *extendedData = nil;
+    id<NSCoding> object = [_cache objectForKey:key extendedData:&extendedData];
+    return object ? [[HJNetworkCacheEntry alloc] initWithObject:object extendedData:extendedData] : nil;
 }
 
 #pragma mark - Access Methods
 
 - (BOOL)containsObjectForKey:(NSString *)key {
-    return [_memoryCache containsObjectForKey:key] || [_diskCache containsObjectForKey:key];
+    if (!key) return NO;
+    HJNetworkCacheEntry *entry = nil;
+    if ([self findPendingEntry:&entry forKey:key]) return entry != nil;
+    return [_cache containsObjectForKey:key];
 }
 
 - (void)containsObjectForKey:(NSString *)key withBlock:(nullable void(^)(NSString *key, BOOL contains))block {
     if (!block) return;
     
-    if ([_memoryCache containsObjectForKey:key]) {
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            block(key, YES);
-        });
-    } else {
-        [_diskCache containsObjectForKey:key withBlock:block];
-    }
+    dispatch_async(HJNetworkCacheCallbackQueue(), ^{
+        block(key, [self containsObjectForKey:key]);
+    });
 }
 
 - (nullable id<NSCoding>)objectForKey:(NSString *)key {
-    if (!key) return nil;
-    
-    id<NSCoding> object = [_memoryCache objectForKey:key];
-    if (!object) {
-        object = [_diskCache objectForKey:key];
-        if (object) {
-            [_memoryCache setObject:object forKey:key];
-        }
-    }
-    return object;
+    return [self entryForKey:key].object;
 }
 
 - (void)objectForKey:(NSString *)key withBlock:(nullable void(^)(NSString *key, id<NSCoding> object))block {
     if (!key || !block) return;
     
-    id<NSCoding> object = [_memoryCache objectForKey:key];
-    if (object) {
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            dispatch_async(dispatch_get_main_queue(), ^{
-                block(key, object);
-            });
+    dispatch_async(HJNetworkCacheCallbackQueue(), ^{
+        id<NSCoding> object = [self objectForKey:key];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            block(key, object);
         });
-    } else {
-        [_diskCache objectForKey:key withBlock:^(NSString *key, id<NSCoding>object) {
-            if (object && ![self->_memoryCache objectForKey:key]) {
-                [self->_memoryCache setObject:object forKey:key];
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                block(key, object);
-            });
-        }];
-    }
+    });
 }
 
 - (nullable id)extendedDataForKey:(NSString *)key {
-    if (!key) return nil;
+    NSData *data = [self entryForKey:key].extendedData;
+    if (!data) return nil;
     
-    id object = [self objectForKey:key];
-    if (!object) return nil;
-    
-    id extendedData = nil;
-    id data = [HJDiskCache getExtendedDataFromObject:object];
-    if (data) {
-        extendedData = [NSKeyedUnarchiver unarchiveObjectWithData:data];
-    }
-    
+    // Any class is possible here. Unlike unarchiveObjectWithData: this does not throw on damaged data.
+    NSKeyedUnarchiver *unarchiver = [[NSKeyedUnarchiver alloc] initForReadingFromData:data error:nil];
+    unarchiver.requiresSecureCoding = NO;
+    id extendedData = [unarchiver decodeTopLevelObjectForKey:NSKeyedArchiveRootObjectKey error:nil];
+    [unarchiver finishDecoding];
     return extendedData;
 }
 
+- (nullable id)extendedDataOfClass:(Class)cls forKey:(NSString *)key {
+    NSData *data = [self entryForKey:key].extendedData;
+    if (!data) return nil;
+    // The unarchiver lets strings, numbers and the like through whatever the class
+    id extendedData = [NSKeyedUnarchiver unarchivedObjectOfClass:cls fromData:data error:nil];
+    return [extendedData isKindOfClass:cls] ? extendedData : nil;
+}
+
 - (void)setObject:(nullable id<NSCoding>)object forKey:(NSString *)key withExtendedData:(id)extendedData {
-    if (!key || (!object || !extendedData)) return;
+    if (!key || !object || !extendedData) return;
     
-    __weak typeof(self) _self = self;
-    dispatch_async(HJRequest_cache_writing_queue(), ^{
-        __strong typeof(_self) self = _self;
-        if (!self) return;
-        [self.memoryCache setObject:object forKey:key];
-    });
+    NSError *error = nil;
+    NSData *archivedData = [NSKeyedArchiver archivedDataWithRootObject:extendedData requiringSecureCoding:YES error:&error];
+    if (!archivedData) {
+        HJLog(nil, @"Cache: the extended data cannot be archived, error = %@", error);
+        return;
+    }
     
-    dispatch_async(HJRequest_cache_writing_queue(), ^{
-        __strong typeof(_self) self = _self;
-        if (!self) return;
-        NSError *error = nil;
-        if (@available(iOS 11.0, *)) {
-            [HJDiskCache setExtendedData:[NSKeyedArchiver archivedDataWithRootObject:extendedData
-                                                               requiringSecureCoding:YES
-                                                                               error:&error]
-                                toObject:object];
-        } else {
-            [HJDiskCache setExtendedData:[NSKeyedArchiver archivedDataWithRootObject:extendedData] toObject:object];
-        }
-        [self.diskCache setObject:object forKey:key];
-    });
+    // The disk is written later, the caller may change its mutable data before
+    if ([(id)object isKindOfClass:[NSData class]]) object = [(NSData *)object copy];
+    [self changeKey:key to:[[HJNetworkCacheEntry alloc] initWithObject:object extendedData:archivedData] completion:nil];
 }
 
 - (void)removeObjectForKey:(NSString *)key {
-    [_memoryCache removeObjectForKey:key];
-    [_diskCache removeObjectForKey:key];
+    if (!key) return;
+    [self removeObjectForKey:key withBlock:nil];
+    [self waitForDisk];
 }
 
 - (void)removeObjectForKey:(NSString *)key withBlock:(nullable void(^)(NSString *key))block {
-    [_memoryCache removeObjectForKey:key];
-    [_diskCache removeObjectForKey:key withBlock:block];
+    dispatch_block_t completion = !block ? nil : ^{
+        dispatch_async(HJNetworkCacheCallbackQueue(), ^{ block(key); });
+    };
+    if (key) {
+        [self changeKey:key to:[[HJNetworkCacheEntry alloc] initWithObject:nil extendedData:nil] completion:completion];
+    } else if (completion) {
+        completion();
+    }
 }
 
 - (void)removeAllObjects {
-    [_memoryCache removeAllObjects];
-    [_diskCache removeAllObjects];
+    [self removeAllObjectsWithBlock:nil];
+    [self waitForDisk];
 }
 
 - (void)removeAllObjectsWithBlock:(void(^)(void))block {
-    [_memoryCache removeAllObjects];
-    [_diskCache removeAllObjectsWithBlock:block];
+    [self clearWithBlock:^{
+        [self->_cache removeAllObjects];
+        if (block) dispatch_async(HJNetworkCacheCallbackQueue(), block);
+    }];
 }
 
 - (void)removeAllObjectsWithProgressBlock:(nullable void(^)(int removedCount, int totalCount))progress
                                  endBlock:(nullable void(^)(BOOL error))end {
-    [_memoryCache removeAllObjects];
-    [_diskCache removeAllObjectsWithProgressBlock:progress endBlock:end];
+    dispatch_queue_t callbackQueue = dispatch_queue_create("com.hj.hjrequest.caching.progress", DISPATCH_QUEUE_SERIAL);
+    [self clearWithBlock:^{
+        // Removes on another queue: wait, or the next write could be removed as well
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        [self->_cache removeAllObjectsWithProgressBlock:^(int removedCount, int totalCount) {
+            if (progress) dispatch_async(callbackQueue, ^{ progress(removedCount, totalCount); });
+        } endBlock:^(BOOL error) {
+            if (end) dispatch_async(callbackQueue, ^{ end(error); });
+            dispatch_semaphore_signal(done);
+        }];
+        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    }];
 }
 
+#pragma mark - HJNetworkCacheStorage
+
+- (HJNetworkCacheItem *)itemForKey:(NSString *)key {
+    HJNetworkCacheEntry *entry = [self entryForKey:key];
+    id object = entry.object;
+    if (!entry.extendedData || ![object isKindOfClass:[NSData class]]) return nil;
+    return [[HJNetworkCacheItem alloc] initWithData:object metadata:entry.extendedData];
+}
+
+- (void)invalidateItemForKey:(NSString *)key {
+    [self removeObjectForKey:key withBlock:nil];
+}
+
+- (void)setItem:(HJNetworkCacheItem *)item forKey:(NSString *)key {
+    if (!key || !item.data || !item.metadata) return;
+    [self changeKey:key to:[[HJNetworkCacheEntry alloc] initWithObject:item.data extendedData:item.metadata] completion:nil];
+}
+
+#pragma mark -
+
 - (NSInteger)totalCost {
+    [self waitForDisk];
     return [_diskCache totalCost];
 }
 
 - (NSString *)description {
-    if (_name) return [NSString stringWithFormat:@"<%@: %p> (%@)", self.class, self, _name];
-    else return [NSString stringWithFormat:@"<%@: %p>", self.class, self];
+    return [NSString stringWithFormat:@"<%@: %p> (%@)", self.class, self, _name];
 }
 
 @end

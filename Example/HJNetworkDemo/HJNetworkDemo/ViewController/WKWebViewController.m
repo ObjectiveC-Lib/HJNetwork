@@ -7,23 +7,19 @@
 
 #import "WKWebViewController.h"
 #import <WebKit/WebKit.h>
-#import "DMURLProtocol.h"
-
-@interface WKWebViewController ()
-
-@end
+#import "DMDemoServer.h"
 
 @implementation WKWebViewController
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    self.title = @"WKWebView";
     
-    NSURLRequest *webViewReq = [[NSURLRequest alloc] initWithURL:[NSURL URLWithString:@"https://ent.163.com/photo/#Index"]];
-    //创建WKWebview
-    WKWebViewConfiguration * config = [[WKWebViewConfiguration alloc] init];
-    WKWebView * wkWebView = [[WKWebView alloc] initWithFrame:CGRectMake(0, 0, [UIScreen mainScreen].bounds.size.width, [UIScreen mainScreen].bounds.size.height) configuration:config];
-    [wkWebView loadRequest:webViewReq];
-    [self.view addSubview:wkWebView];
+    // To send these requests through DMURLProtocol, add pod 'HJNetwork/WebView' and see setupNetworkConfig in AppDelegate.
+    WKWebView *webView = [[WKWebView alloc] initWithFrame:self.view.bounds];
+    webView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:[DMDemoServer urlWithPath:@"html"]]]];
+    [self.view addSubview:webView];
 }
 
 @end

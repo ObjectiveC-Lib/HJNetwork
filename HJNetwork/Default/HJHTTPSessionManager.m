@@ -7,6 +7,7 @@
 //
 
 #import "HJHTTPSessionManager.h"
+#import "HJNetworkConfigPrivate.h"
 
 @interface HJHTTPSessionManager ()
 @property (nonatomic, strong) HJNetworkConfig *config;
@@ -14,23 +15,17 @@
 
 @implementation HJHTTPSessionManager
 
-+ (instancetype)protocolManager {
-    return [[[self class] alloc] initWithBaseURL:nil sessionConfiguration:[HJProtocolManager sharedManager].sessionConfiguration];
-}
-
 + (instancetype)manager:(HJNetworkConfig *)config {
-    return [[[self class] alloc] initWithBaseURL:[NSURL URLWithString:config.baseUrl] config:config];
+    config = config ?: [HJNetworkConfig config];
+    NSString *baseUrl = config.baseUrl;
+    return [[self alloc] initWithBaseURL:baseUrl.length ? [NSURL URLWithString:baseUrl] : nil config:config];
 }
 
 - (instancetype)initWithBaseURL:(NSURL *)url config:(HJNetworkConfig *)config {
     self = [super initWithBaseURL:url sessionConfiguration:config.sessionConfiguration];
     if (self) {
-        self.config = config;
-        self.securityPolicy = self.config.securityPolicy;
-        [self setAuthenticationChallengeHandler:self.config.sessionAuthenticationChallengeHandler];
-        if (@available(iOS 10, *)) {
-            [self setTaskDidFinishCollectingMetricsBlock:self.config.collectingMetricsBlock];
-        }
+        _config = config;
+        HJNetworkSetupManager(self, config);
         [self setupDefaultConfig];
     }
     return self;
@@ -43,6 +38,35 @@
     self.requestSerializer.timeoutInterval = 60;
 }
 
+- (instancetype)copyWithZone:(NSZone *)zone {
+    if (!self.config) return [super copyWithZone:zone];
+    
+    HJHTTPSessionManager *manager = [[[self class] allocWithZone:zone] initWithBaseURL:self.baseURL config:self.config];
+    manager.requestSerializer = [self.requestSerializer copyWithZone:zone];
+    manager.responseSerializer = [self.responseSerializer copyWithZone:zone];
+    return manager;
+}
+
+#pragma mark - DNS
+
+/// Asks the DNS for the full URL. `headers` gets the Host header: the serializer is shared by all requests.
+- (NSString *)resolveURLString:(NSString *)URLString headers:(NSDictionary<NSString *, NSString *> **)headers {
+    if (!self.config.useDNS) return URLString;
+    HJDNSNode *node = HJNetworkDNSNode(self.config, [NSURL URLWithString:URLString relativeToURL:self.baseURL].absoluteString);
+    if (!node) return URLString;
+    
+    if (node.host.length > 0) {
+        NSMutableDictionary *all = [NSMutableDictionary dictionaryWithDictionary:*headers];
+        BOOL hasHost = NO;
+        for (NSString *name in *headers) {
+            if ([name caseInsensitiveCompare:@"host"] == NSOrderedSame) hasHost = YES;
+        }
+        if (!hasHost) all[@"host"] = node.host;
+        *headers = all;
+    }
+    return HJNetworkURLStringWithNode(node, URLString);
+}
+
 - (NSURLSessionDataTask *)dataTaskWithHTTPMethod:(NSString *)method
                                        URLString:(NSString *)URLString
                                       parameters:(id)parameters
@@ -51,23 +75,7 @@
                                 downloadProgress:(nullable void (^)(NSProgress *downloadProgress))downloadProgress
                                          success:(nullable void (^)(NSURLSessionDataTask *task, id _Nullable responseObject))success
                                          failure:(nullable void (^)(NSURLSessionDataTask * _Nullable task, NSError *error))failure {
-    // DNS
-    NSString *urlString = URLString;
-    if (self.config.useDNS) {
-        HJDNSNode *node = nil;
-        if (self.config.dnsNodeBlock) {
-            node = self.config.dnsNodeBlock(urlString);
-        }
-        if (node) {
-            if (node.url != nil && [node.url length] > 0) {
-                urlString = node.url;
-            }
-            if (node.host != nil && [node.host length] > 0) {
-                [self.requestSerializer setValue:node.host forHTTPHeaderField:@"host"];
-            }
-        }
-    }
-    
+    NSString *urlString = [self resolveURLString:URLString headers:&headers];
     return [super dataTaskWithHTTPMethod:method
                                URLString:urlString
                               parameters:parameters
@@ -85,29 +93,31 @@
                       progress:(nullable void (^)(NSProgress * _Nonnull))uploadProgress
                        success:(nullable void (^)(NSURLSessionDataTask * _Nonnull, id _Nullable))success
                        failure:(void (^)(NSURLSessionDataTask * _Nullable, NSError * _Nonnull))failure {
-    // DNS
-    NSString *urlString = URLString;
-    if (self.config.useDNS) {
-        HJDNSNode *node = nil;
-        if (self.config.dnsNodeBlock) {
-            node = self.config.dnsNodeBlock(urlString);
-        }
-        if (node) {
-            if (node.url != nil && [node.url length] > 0) {
-                urlString = node.url;
-            }
-            if (node.host != nil && [node.host length] > 0) {
-                [self.requestSerializer setValue:node.host forHTTPHeaderField:@"host"];
-            }
-        }
-    }
-    
+    NSString *urlString = [self resolveURLString:URLString headers:&headers];
     return [super POST:urlString
             parameters:parameters
                headers:headers
+constructingBodyWithBlock:block
               progress:uploadProgress
                success:success
                failure:failure];
+}
+
+#pragma mark - Redirects
+
+/// AFURLSessionManager answers NO unless its block is set, and NSURLSession then skips the method below.
+- (BOOL)respondsToSelector:(SEL)selector {
+    if (selector == @selector(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:)) return YES;
+    return [super respondsToSelector:selector];
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *_Nullable))completionHandler {
+    [super URLSession:session task:task willPerformHTTPRedirection:response
+           newRequest:HJNetworkRequestForRedirect(request, task, response) completionHandler:completionHandler];
 }
 
 @end

@@ -8,55 +8,85 @@
 #import "HJRetryRequestManager.h"
 #import <HJTask/HJTask.h>
 
-@interface HJRetryTaskManager : HJTaskManager
-+ (instancetype)sharedInstance;
-@end
-
-@implementation HJRetryTaskManager
-+ (instancetype)sharedInstance {
-    static dispatch_once_t once;
-    static HJRetryTaskManager *sharedInstance;
-    dispatch_once(&once, ^ {
-        sharedInstance = [[self alloc] init];
-    });
-    return sharedInstance;
+@implementation HJRetryRequestManager {
+    /// Cancels its tasks when it is released
+    HJTaskManager *_taskManager;
 }
-@end
 
-@implementation HJRetryRequestManager
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _taskManager = [HJTaskManager new];
+        // As requests without retries. The default of HJTask comes last on a busy device.
+        _taskManager.qualityOfService = NSQualityOfServiceUserInitiated;
+    }
+    return self;
+}
+
+- (NSInteger)maxConcurrentCount {
+    return _taskManager.maxConcurrentTaskCount;
+}
+
+- (void)setMaxConcurrentCount:(NSInteger)maxConcurrentCount {
+    _taskManager.maxConcurrentTaskCount = maxConcurrentCount;
+}
+
+- (dispatch_queue_t)callbackQueue {
+    return _taskManager.callbackQueue;
+}
+
+- (void)setCallbackQueue:(dispatch_queue_t)callbackQueue {
+    _taskManager.callbackQueue = callbackQueue;
+}
+
+- (HJRetryRequestKey)requestWithConfig:(HJRetryRequestConfig *)config
+                          retryRequest:(HJCoreRequest *(^)(void))retryRequest
+                       requestProgress:(void (^)(NSProgress *progress))requestProgress
+                     requestCompletion:(void (^)(HJRetryRequestStatus status, id callbackInfo, NSError *error))requestCompletion {
+    HJRetryRequestSource *source = [[HJRetryRequestSource alloc] initWithConfig:config];
+    source.retryRequestBlock = retryRequest;
+    return [_taskManager runTask:source progress:requestProgress ? ^(HJTaskKey key, NSProgress *progress) {
+        requestProgress(progress);
+    } : nil completion:^(HJTaskKey key, HJTaskStage stage, id callbackInfo, NSError *error) {
+        if (!requestCompletion) return;
+        HJRetryRequestStatus status = error ? HJRetryRequestStatusFailure : HJRetryRequestStatusSuccess;
+        if (stage == HJTaskStageCancelled) status = HJRetryRequestStatusCancel;
+        requestCompletion(status, callbackInfo, error);
+    }];
+}
+
+- (void)cancelRequest:(HJRetryRequestKey)key {
+    if (key.length > 0) [_taskManager cancelWithKey:key];
+}
+
+- (void)cancelAllRequests {
+    [_taskManager cancelAll];
+}
+
+#pragma mark - Shared
+
+/// Not public: a limit set by one caller would apply to all others
++ (HJRetryRequestManager *)sharedManager {
+    static HJRetryRequestManager *manager = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        manager = [HJRetryRequestManager new];
+    });
+    return manager;
+}
 
 + (HJRetryRequestKey)requestWithConfig:(HJRetryRequestConfig *)config
                           retryRequest:(HJCoreRequest *(^)(void))retryRequest
                        requestProgress:(void (^)(NSProgress *progress))requestProgress
                      requestCompletion:(void (^)(HJRetryRequestStatus status, id callbackInfo, NSError *error))requestCompletion {
-    if (!config) config = [HJRetryRequestConfig defaultConfig];
-    
-    HJRetryRequestSource *source = [[HJRetryRequestSource alloc] initWithConfig:config];
-    source.retryRequestBlock = retryRequest;
-    source.progress = requestProgress;
-    source.completion = requestCompletion;
-    [[HJRetryTaskManager sharedInstance] executor:source
-                                         progress:^(HJTaskKey key, NSProgress * _Nullable taskProgress) {
-        if (source.progress) {
-            source.progress(taskProgress);
-        }
-    } completion:^(HJTaskKey key, HJTaskStage stage, id _Nullable callbackInfo, NSError * _Nullable error) {
-        HJRetryRequestStatus status = source.status;
-        if (stage == HJTaskStageFinished) {
-            status = error?HJRetryRequestStatusFailure:HJRetryRequestStatusSuccess;
-        } else if (stage == HJTaskStageCancelled) {
-            status = HJRetryRequestStatusCancel;
-        }
-        if (source.completion) {
-            source.completion(status, callbackInfo, error);
-        }
-    }];
-    
-    return source.sourceId;
+    return [[self sharedManager] requestWithConfig:config
+                                      retryRequest:retryRequest
+                                   requestProgress:requestProgress
+                                 requestCompletion:requestCompletion];
 }
 
 + (void)cancelRequest:(HJRetryRequestKey)key {
-    [[HJRetryTaskManager sharedInstance] cancelWithKey:key];
+    [[self sharedManager] cancelRequest:key];
 }
 
 @end

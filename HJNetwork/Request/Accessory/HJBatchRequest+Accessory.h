@@ -9,7 +9,12 @@
 #import "HJBatchRequest.h"
 #import <UIKit/UIKit.h>
 
+NS_ASSUME_NONNULL_BEGIN
+
+/// Passed on to the first HJRequestAccessory of the request, one is added if there is none
 @interface HJBatchRequest (Accessory)
-@property(nonatomic, weak  ) UIView *animatingView;
-@property(nonatomic, strong) NSString *animatingText;
+@property (nonatomic, weak, nullable) UIView *animatingView;
+@property (nonatomic, copy, nullable) NSString *animatingText;
 @end
+
+NS_ASSUME_NONNULL_END

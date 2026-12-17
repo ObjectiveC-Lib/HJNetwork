@@ -12,8 +12,6 @@ extern NSURLCacheStoragePolicy HJCacheStoragePolicyForRequestAndResponse(NSURLRe
     BOOL                        cacheable;
     NSURLCacheStoragePolicy     result;
     
-    //    assert(request != NULL);
-    //    assert(response != NULL);
     
     // First determine if the request is cacheable based on its status code.
     switch ([response statusCode]) {
@@ -46,9 +44,8 @@ extern NSURLCacheStoragePolicy HJCacheStoragePolicyForRequestAndResponse(NSURLRe
     // If we still think it might be cacheable, look at the "Cache-Control" header in the request.
     if (cacheable) {
         NSString *requestHeader = [[request allHTTPHeaderFields][@"Cache-Control"] lowercaseString];
-        if ((requestHeader != nil) &&
-            ([requestHeader rangeOfString:@"no-store"].location != NSNotFound) &&
-            ([requestHeader rangeOfString:@"no-cache"].location != NSNotFound)) {
+        // no-cache only asks for a revalidation, the answer may be stored
+        if ((requestHeader != nil) && [requestHeader rangeOfString:@"no-store"].location != NSNotFound) {
             cacheable = NO;
         }
     }
