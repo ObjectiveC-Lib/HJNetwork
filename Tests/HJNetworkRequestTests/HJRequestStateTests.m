@@ -9,13 +9,22 @@
 #import <HJNetwork/HJDNSNode.h>
 #import <HJNetwork/HJNetworkCache.h>
 #import <HJNetwork/HJNetworkAgent.h>
+#import "../../HJNetwork/Common/Internal/HJDownloadFileReservation.h"  // internal
 
 @interface HJHeaderDownloadRequest : HJTestRequest
 @property (nonatomic, copy) NSDictionary *downloadHeaders;
+@property (nonatomic, copy) NSString *nodeUrl;      ///< Of a DNS node for a.test, nil: none
 @end
 
 @implementation HJHeaderDownloadRequest
 - (NSDictionary *)requestHeaderFieldValueDictionary { return self.downloadHeaders; }
+- (BOOL)useDNS { return self.nodeUrl != nil; }
+- (HJDNSNode *)dnsNode {
+    HJDNSNode *node = [HJDNSNode new];
+    node.url = self.nodeUrl;
+    node.host = @"a.test";
+    return node;
+}
 @end
 
 @interface HJStateRequest : HJTestRequest
@@ -45,9 +54,37 @@
 
 @interface HJStateDownloadAgent : HJNetworkAgent
 @property (nonatomic, copy) NSString *resumeFolder;
+@property (atomic, copy) NSString *source;          ///< What the name of the last resume data was made from
+@end
+@interface HJNetworkAgent (Tests)
+- (NSURL *)resumeDataUrlForDownloadPath:(NSString *)downloadPath source:(NSString *)source;
 @end
 @implementation HJStateDownloadAgent
+- (NSURL *)resumeDataUrlForDownloadPath:(NSString *)downloadPath source:(NSString *)source {
+    self.source = source;
+    return [super resumeDataUrlForDownloadPath:downloadPath source:source];
+}
 - (NSString *)incompleteDownloadTempCacheFolder { return self.resumeFolder; }
+@end
+
+/// The priority is asked when the task has been made
+@interface HJStoppedWithTaskRequest : HJTestRequest
+@property (nonatomic, assign) BOOL stopsWithTask;
+@end
+@implementation HJStoppedWithTaskRequest
+- (HJRequestPriority)requestPriority {
+    if (self.stopsWithTask) {
+        self.stopsWithTask = NO;
+        [self stop];
+    }
+    return [super requestPriority];
+}
+@end
+
+/// HJResumeRecord is private to HJNetworkAgent.m
+@interface NSObject (HJResumeRecord)
+- (instancetype)initWithURL:(NSURL *)URL oldURL:(NSURL *)oldURL;
+- (NSData *)takeDataForURL:(NSURL *)requestURL;
 @end
 
 @interface HJRequestStateTests : HJRequestTestCase
@@ -865,6 +902,156 @@
     XCTAssertNil([self run:request]);
     XCTAssertEqualObjects([NSString stringWithContentsOfFile:request.resumableDownloadPath encoding:NSUTF8StringEncoding error:nil], @"x");
     [server stop];
+}
+
+/// [M11] Stopped after its task was made from the resume data, but before it was started: the data stays for the next one.
+- (void)testDownloadStoppedBeforeItsTaskStartsKeepsTheResumeData {
+    HJTestServer *server = [self serverWithParts:^(int index, HJTestServerResponse *response) {
+        if (index == 0) response.truncateAt = 200000;
+    }];
+    HJStoppedWithTaskRequest *request = [HJStoppedWithTaskRequest requestWithUrl:[server.baseUrl stringByAppendingString:@"/file"]];
+    request.networkAgent = _downloadAgent;
+    request.resumableDownloadPath = [_folder stringByAppendingPathComponent:@"file"];
+    NSUInteger files = [self resumeFiles].count;
+    XCTAssertNotNil([self run:request]);
+    XCTAssertEqual([self resumeFiles].count, files + 1);
+
+    request.stopsWithTask = YES;
+    XCTAssertEqual([self run:request].code, NSURLErrorCancelled);
+    XCTAssertFalse(request.stopsWithTask, @"asked once the task was there");
+    XCTAssertTrue([self waitUntil:^{ return (BOOL)([self resumeFiles].count == files + 1); }]);
+    XCTAssertEqual(server.requests.count, 1);
+
+    XCTAssertNil([self run:request]);
+    XCTAssertNotNil(server.requests.lastObject.headers[@"range"]);
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:request.resumableDownloadPath], [self numberedFile]);
+    [server stop];
+}
+
+#pragma mark - Resume data and DNS nodes
+
+- (HJHeaderDownloadRequest *)downloadFromNode:(HJTestServer *)server {
+    HJHeaderDownloadRequest *request = [HJHeaderDownloadRequest requestWithUrl:@"http://a.test/file"];
+    request.networkAgent = _downloadAgent;
+    request.resumableDownloadPath = [_folder stringByAppendingPathComponent:@"file"];
+    request.nodeUrl = [server.baseUrl stringByAppendingString:@"/file"];
+    return request;
+}
+
+/// Replaces the saved file with the one an earlier version would have left: its name has the whole path, and it has the data
+/// of the system only
+- (void)saveResumeDataLikeAnEarlierVersion:(NSString *)downloadPath {
+    XCTAssertEqual([self resumeFiles].count, 1);
+    NSString *path = [_downloadAgent.resumeFolder stringByAppendingPathComponent:[self resumeFiles].firstObject];
+    NSDictionary *saved = [NSPropertyListSerialization propertyListWithData:[NSData dataWithContentsOfFile:path] options:0 format:NULL error:nil];
+    XCTAssertTrue([saved[@"data"] isKindOfClass:NSData.class], @"%@", saved);
+    [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    NSString *name = HJNetworkMD5String([NSString stringWithFormat:@"v3\n%@\n%@", downloadPath, _downloadAgent.source]);
+    XCTAssertTrue([saved[@"data"] writeToFile:[_downloadAgent.resumeFolder stringByAppendingPathComponent:name] atomically:YES]);
+}
+
+/// Before: the system went on with the old node, and failed as long as that was not there
+- (void)testResumeDataBelongsToItsNode {
+    for (NSNumber *isOldFormat in @[@NO, @YES]) {
+        for (NSNumber *isSameNode in @[@YES, @NO]) {
+            void (^breakOff)(int, HJTestServerResponse *) = ^(int index, HJTestServerResponse *response) {
+                if (index == 0) response.truncateAt = 200000;
+            };
+            HJTestServer *first = [self serverWithParts:breakOff];
+            HJTestServer *second = [self serverWithParts:^(int index, HJTestServerResponse *response) { }];
+            HJHeaderDownloadRequest *request = [self downloadFromNode:first];
+            XCTAssertNotNil([self run:request]);
+            XCTAssertEqual([self resumeFiles].count, 1);
+            if (isOldFormat.boolValue) [self saveResumeDataLikeAnEarlierVersion:request.resumableDownloadPath];
+            
+            HJTestServer *next = isSameNode.boolValue ? first : second;
+            if (!isSameNode.boolValue) [first stop];
+            request = [self downloadFromNode:next];
+            NSString *name = [NSString stringWithFormat:@"old format %@, same node %@", isOldFormat, isSameNode];
+            XCTAssertNil([self run:request], @"%@", name);
+            XCTAssertEqualObjects(next.requests.lastObject.headers[@"range"], isSameNode.boolValue ? @"bytes=200000-" : nil, @"%@", name);
+            XCTAssertEqualObjects(next.requests.lastObject.headers[@"host"], @"a.test", @"%@", name);
+            XCTAssertTrue([[NSData dataWithContentsOfFile:request.resumableDownloadPath] isEqualToData:[self numberedFile]], @"%@", name);
+            XCTAssertEqual([self resumeFiles].count, 0, @"%@", name);
+            [NSFileManager.defaultManager removeItemAtPath:request.resumableDownloadPath error:nil];
+            [first stop];
+            [second stop];
+        }
+    }
+}
+
+/// Before: the app crashed, and again with each start of the download, as the file was still there
+- (void)testDamagedResumeDataOfAnEarlierVersion {
+    HJTestServer *server = [self serverWithParts:^(int index, HJTestServerResponse *response) { }];
+    HJTestRequest *request = [HJTestRequest requestWithUrl:[server.baseUrl stringByAppendingString:@"/file"]];
+    request.networkAgent = _downloadAgent;
+    request.resumableDownloadPath = [_folder stringByAppendingPathComponent:@"file"];
+    XCTAssertNil([self run:request]);   // the agent keeps the source, which is a part of the name
+    XCTAssertNotNil(_downloadAgent.source);
+    NSString *name = HJNetworkMD5String([NSString stringWithFormat:@"v3\n%@\n%@", request.resumableDownloadPath, _downloadAgent.source]);
+    NSString *path = [_downloadAgent.resumeFolder stringByAppendingPathComponent:name];
+    for (id top in @[@"x", @[@1], @1, @{}]) {
+        NSDictionary *archive = @{ @"$archiver": @"NSKeyedArchiver", @"$top": top, @"$objects": @[], @"$version": @100000 };
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:archive format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+        XCTAssertTrue([data writeToFile:path atomically:YES]);
+        // Without an address the data is tried once, and the system can refuse it
+        [NSFileManager.defaultManager removeItemAtPath:request.resumableDownloadPath error:nil];
+        if ([self run:request]) XCTAssertNil([self run:request], @"%@", top);
+        XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:path], @"%@", top);
+        XCTAssertTrue([[NSData dataWithContentsOfFile:request.resumableDownloadPath] isEqualToData:[self numberedFile]], @"%@", top);
+    }
+    [server stop];
+}
+
+/// The system can throw for a damaged archive as well, whatever its policy for failures is
+- (void)testChangedBytesInResumeDataOfAnEarlierVersion {
+    NSDictionary *info = @{ @"NSURLSessionDownloadURL": @"http://1.2.3.4/f", @"NSURLSessionResumeBytesReceived": @10,
+                            @"date": [NSDate dateWithTimeIntervalSince1970:1], @"array": @[@1, @"b"] };
+    NSData *archive = [NSKeyedArchiver archivedDataWithRootObject:info requiringSecureCoding:YES error:nil];
+    NSURL *file = [NSURL fileURLWithPath:[_folder stringByAppendingPathComponent:@"new"]], *oldFile = [NSURL fileURLWithPath:[_folder stringByAppendingPathComponent:@"old"]];
+    NSData *(^take)(NSData *) = ^(NSData *data) {
+        [data writeToURL:oldFile atomically:NO];
+        return [[[NSClassFromString(@"HJResumeRecord") alloc] initWithURL:file oldURL:oldFile] takeDataForURL:[NSURL URLWithString:@"http://1.2.3.4/f"]];
+    };
+    XCTAssertEqualObjects(take(archive), archive);
+    
+    // The first key of the dictionary, object 2, becomes object 1: the dictionary itself. The system asks it for its hash
+    // before it is complete.
+    NSMutableData *cycle = [archive mutableCopy];
+    NSRange key = [archive rangeOfData:[NSData dataWithBytes:(uint8_t[]){ 0x80, 2 } length:2] options:0 range:NSMakeRange(0, archive.length)];
+    XCTAssertNotEqual(key.location, NSNotFound);
+    if (key.location == NSNotFound) return;
+    [cycle replaceBytesInRange:key withBytes:(uint8_t[]){ 0x80, 1 }];
+    XCTAssertNoThrow(take(cycle));
+    XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:oldFile.path]);
+    
+    uint32_t seed = 7;
+    for (int i = 0; i < 6000; i++) {
+        @autoreleasepool {
+            NSMutableData *changed = [archive mutableCopy];
+            for (int count = i % 3; count >= 0; count--) {
+                seed = seed * 1664525 + 1013904223;
+                uint32_t position = (seed >> 8) % changed.length;
+                seed = seed * 1664525 + 1013904223;
+                ((uint8_t *)changed.mutableBytes)[position] = (uint8_t)(seed >> 16);
+            }
+            XCTAssertNoThrow(take(changed), @"%d", i);
+            XCTAssertFalse([NSFileManager.defaultManager fileExistsAtPath:oldFile.path], @"%d", i);
+        }
+    }
+}
+
+/// Before: the name was made from the whole path, which changes when the system moves the sandbox
+- (void)testNameOfTheResumeData {
+    NSString *inside = [_folder stringByAppendingPathComponent:@"file"], *outside = @"/tmp/hjnetwork/file";
+    NSString *(^nameOf)(NSString *) = ^(NSString *path) { return [self->_downloadAgent resumeDataUrlForDownloadPath:path source:@"s"].lastPathComponent; };
+    // On a device, the temporary directory starts with /private/var and the home directory with /var
+    char folder[PATH_MAX], home[PATH_MAX];
+    XCTAssertTrue(realpath(_folder.fileSystemRepresentation, folder) && realpath(NSHomeDirectory().fileSystemRepresentation, home));
+    XCTAssertTrue([@(folder) hasPrefix:[@(home) stringByAppendingString:@"/"]], @"%s is not in %s", folder, home);
+    XCTAssertEqualObjects(nameOf(inside), HJNetworkMD5String([NSString stringWithFormat:@"v4\n%@\ns", HJPathInSandbox(inside, NSHomeDirectory())]));
+    XCTAssertEqualObjects(nameOf(outside), HJNetworkMD5String([NSString stringWithFormat:@"v4\n%@\ns", outside]));
+    XCTAssertNotEqualObjects(nameOf(inside), nameOf([inside stringByAppendingString:@"2"]));
 }
 
 @end

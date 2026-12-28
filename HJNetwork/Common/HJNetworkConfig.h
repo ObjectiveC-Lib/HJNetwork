@@ -71,7 +71,7 @@ typedef id _Nullable (^HJURLSessionTaskAuthenticationChallengeBlock)(NSURLSessio
 /// 响应缓存存在哪里，例如每个用户一个 +[HJNetworkCache cacheWithPath:]，或者自己实现的存储。只用于 HJBaseRequest。
 /// 默认为 nil：添加了 Cache 模块时使用 +[HJNetworkCache sharedCache]，否则不缓存。
 @property (atomic, strong, nullable) id<HJNetworkCacheStorage> cacheStorage;
-/// 返回实际连接的地址和原来的域名，返回 nil 或无效地址时按原地址请求。在发起请求的线程上调用。
+/// 返回实际连接的地址和原来的域名，返回 nil 或无效地址时按原地址请求，见 HJDNSNode。在发起请求的线程上调用。
 @property (atomic, copy, nullable) HJDNSNodeBlock dnsNodeBlock;
 /// HJHTTPSessionManager 和 HJDownloadSessionManager 是否使用 dnsNodeBlock，默认 NO。
 /// HJCoreRequest 不看这里，由请求自己的 useDNS 决定。

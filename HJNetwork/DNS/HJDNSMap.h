@@ -38,6 +38,8 @@ FOUNDATION_EXTERN HJDNSNormalizedMap *HJDNSNormalizeMap(NSDictionary *dict);
 ///  Both are keys of HJDNSServer. When they are the same, the address is marked wherever it is used.
 - (void)setNegativeDNSValue:(NSString *)value key:(NSString *)key;
 - (void)setPositiveDNSValue:(NSString *)value key:(NSString *)key;
+- (void)setNegativeDNSValue:(NSString *)value keys:(NSArray<NSString *> *)keys;
+- (void)setPositiveDNSValue:(NSString *)value keys:(NSArray<NSString *> *)keys;
 
 @end
 

@@ -15,6 +15,7 @@
 #import "HJNetworkCommon.h"
 #import "HJNetworkConfig+UrlFilter.h"
 #import "HJNetworkConfigPrivate.h"
+#import "HJDNSCookieIsolation.h"
 #import "HJDownloadFileReservation.h"
 #import "HJNetworkPrivate.h"
 #import <pthread/pthread.h>
@@ -60,22 +61,53 @@
 /// change it any more. A newer one that never had anything to save leaves it to the older one.
 /// Only the small file with the resume data is accessed here, never the downloaded content.
 @interface HJResumeRecord : NSObject
-- (instancetype)initWithURL:(NSURL *)URL;
-/// The data can be used once: the download adds to the temporary file that it describes
-- (NSData *)takeData;
-- (void)saveData:(NSData *)data;
+/// @param oldURL Where an earlier version has saved it. Only read, and removed together with the other one.
+- (instancetype)initWithURL:(NSURL *)URL oldURL:(NSURL *)oldURL;
+/// The data can be used once: the download adds to the temporary file that it describes. It continues at the address it
+/// came from. If that is not `requestURL` any more, for example of another DNS node, it is removed and nil is returned.
+- (NSData *)takeDataForURL:(NSURL *)requestURL;
+- (void)saveData:(NSData *)data ofURL:(NSURL *)requestURL;
 /// The download is complete, so there is nothing to continue
 - (void)finish;
 @end
 
+static NSString *const HJResumeDataKey = @"data";
+static NSString *const HJResumeURLKey = @"url";
+
+/// The address in resume data, nil if it can't be found: the format is not documented. Earlier versions have saved nothing else.
+static NSURL *HJURLOfResumeData(NSData *data) {
+    NSDictionary *info = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:nil];
+    if (![info isKindOfClass:NSDictionary.class]) return nil;
+    if (info[@"$archiver"]) {
+        NSDictionary *top = info[@"$top"];
+        if (![top isKindOfClass:NSDictionary.class]) return nil;
+        @try {
+            NSKeyedUnarchiver *unarchiver = [[NSKeyedUnarchiver alloc] initForReadingFromData:data error:nil];
+            unarchiver.decodingFailurePolicy = NSDecodingFailurePolicySetErrorAndReturn;
+            NSSet *classes = [NSSet setWithObjects:NSDictionary.class, NSArray.class, NSString.class, NSNumber.class, NSData.class, NSDate.class, NSURL.class, nil];
+            info = [unarchiver decodeObjectOfClasses:classes forKey:top.allKeys.firstObject ?: NSKeyedArchiveRootObjectKey];
+            [unarchiver finishDecoding];
+        } @catch (NSException *exception) {
+            // The system throws for some damaged archives in spite of the policy
+            return nil;
+        }
+        if (![info isKindOfClass:NSDictionary.class]) return nil;
+    }
+    id address = info[@"NSURLSessionDownloadURL"];
+    if ([address isKindOfClass:NSURL.class]) return address;
+    return [address isKindOfClass:NSString.class] ? [NSURL URLWithString:address] : nil;
+}
+
 @implementation HJResumeRecord {
     HJResumeFile *_file;
+    NSURL *_oldURL;
     NSUInteger _number;
 }
 
-- (instancetype)initWithURL:(NSURL *)URL {
+- (instancetype)initWithURL:(NSURL *)URL oldURL:(NSURL *)oldURL {
     self = [super init];
     if (self) {
+        _oldURL = oldURL;
         _file = [HJResumeFile fileWithURL:URL];
         @synchronized (_file) { _number = ++_file.count; }
     }
@@ -89,23 +121,48 @@
     return YES;
 }
 
-- (NSData *)takeData {
+/// Called with the lock. NO if one is still there: it would be used again.
+- (BOOL)removeFiles {
+    BOOL isRemoved = YES;
+    for (NSURL *URL in @[_file.URL, _oldURL]) {
+        NSError *error = nil;
+        if (![NSFileManager.defaultManager removeItemAtURL:URL error:&error] && error.code != NSFileNoSuchFileError) isRemoved = NO;
+    }
+    return isRemoved;
+}
+
+- (NSData *)takeDataForURL:(NSURL *)requestURL {
     @synchronized (_file) {
-        NSData *data = [NSData dataWithContentsOfURL:_file.URL];
-        if (!data || ![self own]) return nil;
-        return [NSFileManager.defaultManager removeItemAtURL:_file.URL error:nil] ? data : nil;
+        NSData *data = nil, *saved = [NSData dataWithContentsOfURL:_file.URL];
+        NSURL *URL = nil;
+        if (saved) {
+            NSDictionary *info = [NSPropertyListSerialization propertyListWithData:saved options:NSPropertyListImmutable format:NULL error:nil];
+            if ([info isKindOfClass:NSDictionary.class] && [info[HJResumeDataKey] isKindOfClass:NSData.class] &&
+                [info[HJResumeURLKey] isKindOfClass:NSString.class]) {
+                data = info[HJResumeDataKey];
+                URL = [NSURL URLWithString:info[HJResumeURLKey]];
+            }
+        } else {
+            data = saved = [NSData dataWithContentsOfURL:_oldURL];
+            // If it can't be found, the data is tried: at worst this fails once, and the address is saved with it
+            URL = data ? HJURLOfResumeData(data) ?: requestURL : nil;
+        }
+        if (!saved || ![self own] || ![self removeFiles]) return nil;
+        return [URL.absoluteString isEqualToString:requestURL.absoluteString] ? data : nil;
     }
 }
 
-- (void)saveData:(NSData *)data {
+- (void)saveData:(NSData *)data ofURL:(NSURL *)requestURL {
+    NSDictionary *info = @{ HJResumeDataKey: data, HJResumeURLKey: requestURL.absoluteString ?: @"" };
+    NSData *saved = [NSPropertyListSerialization dataWithPropertyList:info format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
     @synchronized (_file) {
-        if ([self own]) [data writeToURL:_file.URL atomically:YES];
+        if ([self own]) [saved writeToURL:_file.URL atomically:YES];
     }
 }
 
 - (void)finish {
     @synchronized (_file) {
-        if ([self own]) [NSFileManager.defaultManager removeItemAtURL:_file.URL error:nil];
+        if ([self own]) [self removeFiles];
     }
 }
 
@@ -139,7 +196,8 @@ static BOOL HJCanSaveResumeData(NSURLSessionTask *task) {
     NSURLRequest *request = task.currentRequest ?: task.originalRequest;
     if (![request.URL isEqual:task.originalRequest.URL]) return NO;
     NSHTTPCookieStorage *cookies = objc_getAssociatedObject(task, &HJResumeCookieStorageKey);
-    if ([cookies cookiesForURL:request.URL].count) return NO;
+    NSURL *cookieURL = HJDNSCookieLogicalURLForTask(task) ?: request.URL;
+    if ([cookies cookiesForURL:cookieURL].count) return NO;
     NSHTTPURLResponse *response = [task.response isKindOfClass:NSHTTPURLResponse.class] ? (id)task.response : nil;
     if ([response valueForHTTPHeaderField:@"Set-Cookie"]) return NO;
     // The key of the resume data has all headers that the app sends, so it also changes when one is added. Those of the
@@ -159,7 +217,7 @@ static void HJSaveResumeData(NSURLSessionTask *task, NSData *resumeData) {
     if (resumeData && !HJCanSaveResumeData(task)) resumeData = nil;
     // `response` is the one of the earlier download until there is an answer. The count then includes what was there.
     if (!resumeData && task.countOfBytesReceived == 0) resumeData = objc_getAssociatedObject(task, &HJUsedResumeDataKey);
-    if (resumeData) [record saveData:resumeData];
+    if (resumeData) [record saveData:resumeData ofURL:task.originalRequest.URL];
 }
 
 static const NSUInteger HJDownloadErrorBodyLimit = 64 * 1024;
@@ -253,8 +311,16 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
     manager.responseSerializer = [AFHTTPResponseSerializer serializer];
     manager.responseSerializer.acceptableStatusCodes = _allStatusCodes;
     HJNetworkSetupManager(manager, _config);
+    [manager setDataTaskDidReceiveResponseBlock:^NSURLSessionResponseDisposition(NSURLSession *session, NSURLSessionDataTask *dataTask, NSURLResponse *response) {
+        HJDNSCookieStoreResponseForTask(dataTask, response, session.configuration);
+        return NSURLSessionResponseAllow;
+    }];
+    [manager setDataTaskWillCacheResponseBlock:^NSCachedURLResponse *(NSURLSession *session, NSURLSessionDataTask *dataTask, NSCachedURLResponse *proposedResponse) {
+        return HJNetworkCacheResponse(session, dataTask, proposedResponse);
+    }];
     [manager setTaskWillPerformHTTPRedirectionBlock:^NSURLRequest *(NSURLSession *session, NSURLSessionTask *task, NSURLResponse *response, NSURLRequest *request) {
-        return HJNetworkRequestForRedirect(request, task, response);
+        NSURLRequest *redirect = HJNetworkRequestForRedirect(request, task, response);
+        return HJDNSCookieHandleRedirectForTask(task, response, redirect, session.configuration);
     }];
     return manager;
 }
@@ -286,16 +352,18 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
 #pragma mark -
 
 - (void)addRequest:(HJCoreRequest *)request {
+    [self addRequest:request run:nil bypassCacheRead:NO];
+}
+
+- (void)addRequest:(HJCoreRequest *)request run:(nullable id)run bypassCacheRead:(BOOL)bypassCacheRead {
     NSParameterAssert(request != nil);
     
-    id run = request.startedRun;
-    request.startedRun = nil;
     if (!run) {
         // Added without `start`
         run = [NSObject new];
         [request beginRun:run];
     }
-    request.runningAgent = self;
+    [request setRunningAgent:self forRun:run];
     
     // Everything is asked here, on the thread of `start`: the request can be changed while the cache is read
     NSError * __autoreleasing requestSerializationError = nil;
@@ -333,6 +401,7 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
                                                cacheRequest:cacheRequest
                                                  logicalURL:logicalURL
                                               configuration:manager.session.configuration
+                                            bypassCacheRead:bypassCacheRead
                                                       write:&write];
         }
         taskBlock = [self taskBlockWithURLRequest:urlRequest
@@ -341,17 +410,26 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
                                           manager:manager];
     }
     
+    HJRequestRunState state = HJRequestRunStateActive;
     Lock();
-    if (taskBlock) [_requestsRecord setObject:request forKey:run];  // retains the request
+    state = [request stateOfRun:run];
+    if (taskBlock && state == HJRequestRunStateActive) {
+        [_requestsRecord setObject:request forKey:run];  // retains the request
+    }
     Unlock();
     
-    if (!taskBlock) {
+    if (state == HJRequestRunStateReplaced) {
+        return;
+    } else if (state == HJRequestRunStateStopped) {
+        // Stopped before it was recorded, so nobody has reported it: settle only this specific `run`.
+        dispatch_async(_processingQueue, ^{
+            if (request.currentRun != run) return;
+            [self requestDidFailWithRequest:request run:run error:[self errorWithCode:NSURLErrorCancelled]];
+        });
+    } else if (!taskBlock) {
         [self requestDidFailWithRequest:request
                                     run:run
                                   error:requestSerializationError ?: [self errorWithCode:NSURLErrorUnknown]];
-    } else if (request.stopped) {
-        // Before it was recorded, so nobody has reported it
-        [self cancelRequest:request];
     } else if (cacheReadBlock) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             HJRequestResult *result = cacheReadBlock(request, run);
@@ -371,6 +449,8 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
 }
 
 - (void)sendRequest:(HJCoreRequest *)request run:(id)run taskBlock:(HJTaskBlock)taskBlock {
+    // The record can have the last reference. Released with the lock, the dealloc of an app that uses the agent would wait forever.
+    NS_VALID_UNTIL_END_OF_SCOPE HJCoreRequest *kept = request;
     Lock();
     BOOL wanted = [_requestsRecord objectForKey:run] != nil && request.currentRun == run;
     if (!wanted) [_requestsRecord removeObjectForKey:run];
@@ -401,7 +481,7 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
     Unlock();
     
     if (!wanted) {
-        [task cancel];
+        [self cancelTask:task ofRequest:request];
     } else if (!task) {
         [self requestDidFailWithRequest:request run:run error:[self errorWithCode:NSURLErrorUnknown]];
     } else {
@@ -424,8 +504,10 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
 
 /// NO if somebody else goes on with it
 - (BOOL)takeRun:(id)run {
+    NS_VALID_UNTIL_END_OF_SCOPE HJCoreRequest *request = nil;  // see sendRequest:run:taskBlock:
     Lock();
-    BOOL taken = [_requestsRecord objectForKey:run] != nil;
+    request = [_requestsRecord objectForKey:run];
+    BOOL taken = request != nil;
     [_requestsRecord removeObjectForKey:run];
     Unlock();
     return taken;
@@ -434,6 +516,7 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
 - (void)cancelRequest:(HJCoreRequest *)request {
     NSParameterAssert(request != nil);
     
+    NS_VALID_UNTIL_END_OF_SCOPE HJCoreRequest *kept = request;  // see sendRequest:run:taskBlock:
     Lock();
     NSURLSessionTask *task = request.currentTask;
     id run = request.currentRun;
@@ -444,6 +527,7 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
 }
 
 - (void)cancelRunNumber:(NSUInteger)number ofRequest:(HJCoreRequest *)request task:(NSURLSessionTask *)oldTask {
+    NS_VALID_UNTIL_END_OF_SCOPE HJCoreRequest *kept = request;  // see sendRequest:run:taskBlock:
     // With the lock: the run gets its task with it too
     Lock();
     NSURLSessionTask *task = nil;
@@ -497,7 +581,9 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
 }
 
 - (void)removeTaskFromRecord:(NSURLSessionTask *)task {
+    NS_VALID_UNTIL_END_OF_SCOPE HJCoreRequest *request = nil;  // see sendRequest:run:taskBlock:
     Lock();
+    request = [_requestsRecord objectForKey:task];
     [_requestsRecord removeObjectForKey:task];
     Unlock();
 }
@@ -543,7 +629,7 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
 }
 
 - (HJDNSNode *)dnsNodeForRequest:(HJCoreRequest *)request url:(NSString *)url {
-    if (![request useDNS]) return nil;
+    if (![request useDNS] || !HJNetworkCanUseNode([request requestCachePolicy], nil)) return nil;
     
     HJDNSNode *node = [request dnsNode];
     if (!node) {
@@ -568,9 +654,12 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
     
     // If api needs server username and password
     NSArray<NSString *> *authorizationHeaderFieldArray = [request requestAuthorizationHeaderFieldArray];
-    if (authorizationHeaderFieldArray != nil) {
-        [requestSerializer setAuthorizationHeaderFieldWithUsername:authorizationHeaderFieldArray.firstObject
-                                                          password:authorizationHeaderFieldArray.lastObject];
+    if ([authorizationHeaderFieldArray isKindOfClass:[NSArray class]] &&
+        authorizationHeaderFieldArray.count >= 2 &&
+        [authorizationHeaderFieldArray[0] isKindOfClass:[NSString class]] &&
+        [authorizationHeaderFieldArray[1] isKindOfClass:[NSString class]]) {
+        [requestSerializer setAuthorizationHeaderFieldWithUsername:authorizationHeaderFieldArray[0]
+                                                          password:authorizationHeaderFieldArray[1]];
     }
     
     // If api needs to add custom value to HTTPHeaderField
@@ -582,8 +671,8 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
         }
     }
     
-    // If api needs to add Host to HTTPHeaderField
-    if (node.host.length > 0) {
+    // If api needs to add Host to HTTPHeaderField (only when DNS node actually replaced the URL)
+    if (node.host.length > 0 && ![requestSerializer valueForHTTPHeaderField:@"Host"]) {
         [requestSerializer setValue:node.host forHTTPHeaderField:@"host"];
     }
     
@@ -604,7 +693,8 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
     NSString *logical = [self buildRequestUrl:request];
     if (logicalURL) *logicalURL = logical;
     HJDNSNode *node = [self dnsNodeForRequest:request url:logical];
-    NSString *url = HJNetworkURLStringWithNode(node, logical);
+    NSURL *resolvedNodeURL = HJNetworkURLOfNode(node);
+    NSString *url = resolvedNodeURL ? node.url : logical;
     if (url.length == 0 || ![NSURL URLWithString:url]) {
         if (error) {
             NSString *description = [NSString stringWithFormat:@"Invalid URL (%@)", url];
@@ -626,20 +716,30 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
     if (!method) return nil;
 
     id parameters = request.requestArgument;
-    AFHTTPRequestSerializer *serializer = [self requestSerializerForRequest:request node:node];
+    AFHTTPRequestSerializer *serializer = [self requestSerializerForRequest:request node:resolvedNodeURL ? node : nil];
     AFConstructingBlock body = request.constructingBodyBlock;
+    NSURL *logicalNSURL = logical ? [NSURL URLWithString:logical] : nil;
     if (body && ([method isEqualToString:@"POST"] || [method isEqualToString:@"PUT"])) {
-        return [serializer multipartFormRequestWithMethod:method URLString:url parameters:parameters
-                                constructingBodyWithBlock:body error:error];
+        NSMutableURLRequest *multipart = [serializer multipartFormRequestWithMethod:method URLString:url parameters:parameters
+                                                          constructingBodyWithBlock:body error:error];
+        if (multipart && resolvedNodeURL) {
+            HJNetworkIsolateURLCache(multipart, logicalNSURL, resolvedNodeURL, node.host);
+            HJDNSCookieMarkRequest(multipart, logicalNSURL);
+        }
+        return multipart;
     }
-    NSURLRequest *serialized = [serializer requestWithMethod:method URLString:url parameters:parameters error:error];
+    NSMutableURLRequest *serialized = [serializer requestWithMethod:method URLString:url parameters:parameters error:error];
     if (serialized && cacheRequest) {
         id filtered = [request cacheFileNameFilterForRequestArgument:parameters];
         BOOL isJSON = [serializer isKindOfClass:AFJSONRequestSerializer.class];
         // The order of the keys in a dictionary can change, that of Swift with every launch
         if (isJSON) ((AFJSONRequestSerializer *)serializer).writingOptions |= NSJSONWritingSortedKeys;
-        *cacheRequest = filtered == parameters && !isJSON ? serialized :
+        *cacheRequest = filtered == parameters && !isJSON ? [serialized copy] :
                         [serializer requestWithMethod:method URLString:url parameters:filtered error:nil];
+    }
+    if (serialized && resolvedNodeURL) {
+        HJNetworkIsolateURLCache(serialized, logicalNSURL, resolvedNodeURL, node.host);
+        HJDNSCookieMarkRequest(serialized, logicalNSURL);
     }
     return serialized;
 }
@@ -654,12 +754,19 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
         __block NSURLSessionDataTask *dataTask = nil;
         [self useManager:^(AFHTTPSessionManager *manager) {
             HJCacheWriteBlock write = manager == preparedManager ? cacheWrite : nil;
-            dataTask = [manager dataTaskWithRequest:urlRequest
+            NSURLRequest *wireRequest = urlRequest;
+            if (HJDNSCookieLogicalURLForRequest(urlRequest)) {
+                NSMutableURLRequest *mutableRequest = [urlRequest mutableCopy];
+                HJDNSCookieInjectForMarkedRequest(mutableRequest, manager.session.configuration);
+                wireRequest = mutableRequest;
+            }
+            dataTask = [manager dataTaskWithRequest:wireRequest
                                      uploadProgress:uploadProgress
                                    downloadProgress:nil
                                   completionHandler:^(NSURLResponse * __unused response, id responseObject, NSError *error) {
                 [self handleRequestResult:dataTask responseObject:responseObject downloadTarget:nil cacheWrite:write error:error];
             }];
+            HJDNSCookieAttachToTask(dataTask, wireRequest);
         }];
         return dataTask;
     };
@@ -696,7 +803,9 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
         stagingError = error;
         return nil; // This block handles the move and owns the result.
     };
+    __block NSURLSessionConfiguration *downloadConfiguration = nil;
     void (^completionHandler)(NSURLResponse *, NSURL *, NSError *) = ^(NSURLResponse *response, NSURL *filePath, NSError *error) {
+        HJDNSCookieStoreResponseForTask(downloadTask, response ?: downloadTask.response, downloadConfiguration);
         NSError *failure = error ?: stagingError;
         if (!failure && !staged) failure = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil];
         [self handleRequestResult:downloadTask responseObject:staged ? stage : nil downloadTarget:target cacheWrite:nil error:failure];
@@ -707,13 +816,21 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
         // With the headers: the resume data contains those of the first request, such as an old token.
         // Whether the content is still the same is checked by NSURLSession.
         NSURLSessionConfiguration *configuration = manager.session.configuration;
+        downloadConfiguration = configuration;
         NSDictionary *headers = HJNetworkDownloadHeaders(urlRequest, configuration);
         // The session adds cookies after serialization. Its resume data cannot identify their account.
         NSString *source = headers[@"range"] || HJNetworkHasSessionCookies(urlRequest, configuration) ? nil :
             HJNetworkRequestIdentity(urlRequest, headers, logicalUrl);
         NSURL *localUrl = source ? [self resumeDataUrlForDownloadPath:downloadPath source:source] : nil;
-        HJResumeRecord *record = localUrl ? [[HJResumeRecord alloc] initWithURL:localUrl] : nil;
-        NSData *data = ignoreResumeData ? nil : [record takeData];
+        HJResumeRecord *record = localUrl ? [[HJResumeRecord alloc] initWithURL:localUrl
+                                                                         oldURL:[self oldResumeDataUrlForDownloadPath:downloadPath source:source]] : nil;
+        NSData *data = ignoreResumeData ? nil : [record takeDataForURL:urlRequest.URL];
+        NSURLRequest *wireRequest = urlRequest;
+        if (HJDNSCookieLogicalURLForRequest(urlRequest)) {
+            NSMutableURLRequest *mutableRequest = [urlRequest mutableCopy];
+            HJDNSCookieInjectForMarkedRequest(mutableRequest, configuration);
+            wireRequest = mutableRequest;
+        }
         // Try to resume with resumeData.
         // Even though we try to validate the resumeData, this may still fail and raise excecption.
         if (data && [HJNetworkUtils validateResumeData:data]) {
@@ -729,17 +846,18 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
             if (downloadTask) objc_setAssociatedObject(downloadTask, &HJUsedResumeDataKey, data, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         if (!downloadTask) {
-            downloadTask = [manager downloadTaskWithRequest:urlRequest
+            downloadTask = [manager downloadTaskWithRequest:wireRequest
                                                    progress:downloadProgressBlock
                                                 destination:destination
                                           completionHandler:completionHandler];
         }
+        HJDNSCookieAttachToTask(downloadTask, wireRequest);
         if (downloadTask && headers[@"range"]) {
             objc_setAssociatedObject(downloadTask, &HJCallerRangeKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         if (downloadTask && localUrl) {
             objc_setAssociatedObject(downloadTask, &HJResumeRecordKey, record, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            if (urlRequest.HTTPShouldHandleCookies && configuration.HTTPShouldSetCookies) {
+            if (HJNetworkRequestHandlesCookies(urlRequest) && configuration.HTTPShouldSetCookies) {
                 objc_setAssociatedObject(downloadTask, &HJResumeCookieStorageKey, configuration.HTTPCookieStorage, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
         }
@@ -951,8 +1069,16 @@ typedef NSURLSessionTask * (^HJTaskBlock)(void);
     NSString *folder = [self incompleteDownloadTempCacheFolder];
     if (downloadPath.length == 0 || !folder) return nil;
     
-    NSString *name = [HJNetworkUtils md5StringFromString:[NSString stringWithFormat:@"v3\n%@\n%@", downloadPath, source]];
+    // The same after the app was updated or restored, when the system has moved its sandbox
+    NSString *path = HJPathInSandbox(downloadPath, NSHomeDirectory()) ?: downloadPath;
+    NSString *name = [HJNetworkUtils md5StringFromString:[NSString stringWithFormat:@"v4\n%@\n%@", path, source]];
     return [NSURL fileURLWithPath:[folder stringByAppendingPathComponent:name]];
+}
+
+/// The name of an earlier version, whose file has the resume data only
+- (NSURL *)oldResumeDataUrlForDownloadPath:(NSString *)downloadPath source:(NSString *)source {
+    NSString *name = [HJNetworkUtils md5StringFromString:[NSString stringWithFormat:@"v3\n%@\n%@", downloadPath, source]];
+    return [NSURL fileURLWithPath:[[self incompleteDownloadTempCacheFolder] stringByAppendingPathComponent:name]];
 }
 
 /// Errors after which the resume data is still good

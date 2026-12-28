@@ -5,8 +5,10 @@
 
 #import <XCTest/XCTest.h>
 #import <HJNetwork/HJHTTPDefault.h>
+#import <HJNetwork/HJDNSResolveManager.h>
 #import <HJNetwork/HJProtocol.h>
 #import "HJTestServer.h"
+#import "HJTestURLCache.h"
 #import "HJTestConcurrency.h"
 
 @interface HJTestSessionManager : HJHTTPSessionManager
@@ -105,7 +107,7 @@
 - (void)testMultipartForm {
     // Big enough for several pieces, for small ones see testProgressOfSmallBodies
     NSMutableData *file = [[@"content of the file" dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
-    [file appendData:[[@"" stringByPaddingToLength:1 << 20 withString:@"x" startingAtIndex:0] dataUsingEncoding:NSUTF8StringEncoding]];
+    [file appendData:[[@"" stringByPaddingToLength:HJTestLength(1 << 20, 50000) withString:@"x" startingAtIndex:0] dataUsingEncoding:NSUTF8StringEncoding]];
     for (NSNumber *dns in @[@NO, @YES]) {
         if (dns.boolValue) [self mapHost:[NSMutableArray array]];
         NSString *url = dns.boolValue ? @"http://a.test/form" : @"/form";
@@ -168,16 +170,340 @@
 /// An unusable address must not stop the request
 - (void)testBadNode {
     _config.useDNS = YES;
-    for (NSString *url in @[@"", @"http://["]) {
+    for (NSString *url in @[@"", @"http://[", @"127.0.0.1", @"not a url", @"http://bad host/x", @"ftp://127.0.0.1/z", @"http:///z"]) {
         _config.dnsNodeBlock = ^HJDNSNode *(NSString *original) {
             HJDNSNode *node = [HJDNSNode new];
             node.url = url;
+            node.host = @"a.test";
             return node;
         };
-        XCTAssertEqualObjects([self get:@"/z" with:_manager headers:nil], @{ @"path": @"/z" });
+        XCTAssertEqualObjects([self get:@"/z" with:_manager headers:nil], @{ @"path": @"/z" }, @"%@", url);
+        XCTAssertNotEqualObjects(_server.requests.lastObject.headers[@"host"], @"a.test", @"%@", url);
     }
     _config.dnsNodeBlock = nil;
     XCTAssertEqualObjects([self get:@"/z" with:_manager headers:nil], @{ @"path": @"/z" });
+}
+
+/// Before: b.test got what the URL cache had for a.test, as both have the same node
+- (void)testURLCacheKeepsDomainsApart {
+    for (NSNumber *cookies in @[@YES, @NO]) {
+        HJNetworkConfig *config = [HJNetworkConfig config];
+        config.sessionConfiguration = HJTestCachingConfiguration();
+        config.useDNS = YES;
+        HJHTTPSessionManager *manager = [HJHTTPSessionManager manager:config];
+        manager.requestSerializer.HTTPShouldHandleCookies = cookies.boolValue;
+        NSArray *problems = HJTestURLCacheProblems(config.sessionConfiguration.URLCache, YES, ^(NSString *baseUrl) {
+            config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+                NSURLComponents *components = [NSURLComponents componentsWithString:url];
+                if (![components.host hasSuffix:@".test"]) return nil;
+                HJDNSNode *node = [HJDNSNode new];
+                node.host = components.host;
+                node.url = [baseUrl stringByAppendingFormat:@"%@%@", components.path, components.query ? [@"?" stringByAppendingString:components.query] : @""];
+                return node;
+            };
+        }, ^(NSString *url) {
+            id answer = [self get:url with:manager headers:nil];
+            return [answer isKindOfClass:NSDictionary.class] ? answer : @{ @"error": [answer description] ?: @"" };
+        });
+        XCTAssertEqualObjects(problems, @[]);
+        [manager invalidateSessionCancelingTasks:YES resetSession:NO];
+    }
+}
+
+- (HJHTTPSessionManager *)cachingManagerWithConfig:(HJNetworkConfig *)config {
+    config.sessionConfiguration = HJTestCachingConfiguration();
+    config.useDNS = YES;
+    [self useNode:_server.baseUrl with:config];
+    return [HJHTTPSessionManager manager:config];
+}
+
+- (void)useNode:(NSString *)baseUrl with:(HJNetworkConfig *)config {
+    config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+        NSURLComponents *components = [NSURLComponents componentsWithString:url];
+        if (![components.host hasSuffix:@".test"]) return nil;
+        HJDNSNode *node = [HJDNSNode new];
+        node.host = components.port ? [NSString stringWithFormat:@"%@:%@", components.host, components.port] : components.host;
+        node.url = [baseUrl stringByAppendingFormat:@"%@%@", components.path, components.query ? [@"?" stringByAppendingString:components.query] : @""];
+        return node;
+    };
+}
+
+- (NSDictionary *)load:(NSString *)url parameters:(NSDictionary *)parameters policy:(NSURLRequestCachePolicy)policy
+               headers:(NSDictionary *)headers with:(HJHTTPSessionManager *)manager {
+    manager.requestSerializer.cachePolicy = policy;
+    id answer = [self wait:^(id success, id failure) {
+        [manager GET:url parameters:parameters headers:headers progress:nil success:success failure:failure];
+    }];
+    return [answer isKindOfClass:NSError.class] ? @{ @"code": @([answer code]) } : answer;
+}
+
+/// Before: the answers of a node were not stored, so nothing was found
+- (void)testURLCacheOfTheDomain {
+    for (NSNumber *cookies in @[@YES, @NO]) {
+        HJNetworkConfig *config = [HJNetworkConfig config];
+        HJHTTPSessionManager *manager = [self cachingManagerWithConfig:config];
+        manager.requestSerializer.HTTPShouldHandleCookies = cookies.boolValue;
+        NSArray *problems = HJTestURLCacheOfDomainProblems(^(NSString *baseUrl) {
+            [self useNode:baseUrl with:config];
+        }, ^(NSString *url, NSURLRequestCachePolicy policy, NSDictionary *headers) {
+            return [self load:url parameters:nil policy:policy headers:headers with:manager];
+        });
+        XCTAssertEqualObjects(problems, @[]);
+        [manager invalidateSessionCancelingTasks:YES resetSession:NO];
+    }
+}
+
+/// Before: b.test got the answer of a.test, as http://a.test@ip/path and http://b.test@ip/path are sent to the same URL
+- (void)testURLCacheOfTheHostInTheURL {
+    HJDNSResolveManager *resolver = [HJDNSResolveManager manager];
+    for (NSNumber *cookies in @[@YES, @NO]) {
+        HJNetworkConfig *config = [HJNetworkConfig config];
+        HJHTTPSessionManager *manager = [self cachingManagerWithConfig:config];
+        manager.requestSerializer.HTTPShouldHandleCookies = cookies.boolValue;
+        config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+            return [resolver resolveURL:[NSURL URLWithString:url]];
+        };
+        NSArray *problems = HJTestURLCacheOfHostInURLProblems(config.sessionConfiguration.URLCache, nil, ^(NSString *url, NSURLRequestCachePolicy policy, NSDictionary *headers) {
+            return [self load:url parameters:nil policy:policy headers:headers with:manager];
+        });
+        XCTAssertEqualObjects(problems, @[]);
+        [manager invalidateSessionCancelingTasks:YES resetSession:NO];
+    }
+}
+
+/// Before: only the user name in http://a.test@ip/path is a domain, but the answers for any other user name were not stored either
+- (void)testURLCacheOfAUserNameThatIsNotADomain {
+    HJTestServer *server = [HJTestServer serverWithHandler:^(HJTestServerRequest *request) {
+        HJTestServerResponse *response = [HJTestServerResponse JSON:@{ @"host": request.headers[@"host"] ?: @"" }];
+        response.headers = @{ @"Content-Type": @"application/json", @"Cache-Control": @"max-age=600" };
+        return response;
+    }];
+    HJNetworkConfig *config = [HJNetworkConfig config];
+    HJHTTPSessionManager *manager = [self cachingManagerWithConfig:config];
+    NSString *baseUrl = server.baseUrl;
+    config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+        HJDNSNode *node = [HJDNSNode new];
+        node.url = [baseUrl stringByAppendingString:[NSURL URLWithString:url].path];
+        node.host = @"alias.test";
+        return node;
+    };
+    NSDictionary *(^load)(NSString *, NSURLRequestCachePolicy) = ^(NSString *url, NSURLRequestCachePolicy policy) {
+        return [self load:url parameters:nil policy:policy headers:nil with:manager];
+    };
+    NSDictionary *answer = @{ @"host": @"alias.test" }, *nothing = @{ @"code": @(NSURLErrorResourceUnavailable) };
+    for (NSString *user in @[@"user", @"alias.test"]) {
+        NSString *url = [NSString stringWithFormat:@"http://%@@cname.test:9/x", user];
+        XCTAssertEqualObjects(load(url, NSURLRequestUseProtocolCachePolicy), answer);
+        XCTAssertEqualObjects(load(url, NSURLRequestReturnCacheDataDontLoad), [user isEqual:@"user"] ? answer : nothing, @"%@", user);
+    }
+    XCTAssertEqual(server.requests.count, 2);
+    [manager invalidateSessionCancelingTasks:YES resetSession:NO];
+    [server stop];
+}
+
+/// The 304 is the answer to a question of the app, so it gets that one, as without a node
+- (void)testAppGetsTheAnswerToItsCondition {
+    HJTestServer *server = [HJTestServer serverWithHandler:^(HJTestServerRequest *request) {
+        BOOL isKnown = request.headers[@"if-none-match"] != nil;
+        HJTestServerResponse *response = isKnown ? [HJTestServerResponse status:304 body:nil] : [HJTestServerResponse JSON:@{ @"content": @1 }];
+        response.headers = @{ @"Content-Type": @"application/json", @"Cache-Control": @"max-age=600", @"ETag": isKnown ? @"\"2\"" : @"\"1\"" };
+        return response;
+    }];
+    HJNetworkConfig *config = [HJNetworkConfig config];
+    HJHTTPSessionManager *manager = [self cachingManagerWithConfig:config];
+    [self useNode:server.baseUrl with:config];
+    AFHTTPResponseSerializer *serializer = [AFHTTPResponseSerializer serializer];
+    serializer.acceptableStatusCodes = [NSIndexSet indexSetWithIndex:304];
+    [self load:@"http://a.test:9/x" parameters:nil policy:NSURLRequestUseProtocolCachePolicy headers:nil with:manager];
+    AFHTTPResponseSerializer *old = manager.responseSerializer;
+    manager.responseSerializer = serializer;
+    __block NSHTTPURLResponse *response = nil;
+    __block NSInteger asked = 0;
+    [manager setDataTaskWillCacheResponseBlock:^NSCachedURLResponse *(NSURLSession *session, NSURLSessionDataTask *task, NSCachedURLResponse *proposed) {
+        asked++;
+        return proposed;
+    }];
+    XCTestExpectation *done = [self expectationWithDescription:@"304"];
+    [manager GET:@"http://a.test:9/x" parameters:nil headers:@{ @"If-None-Match": @"\"1\"" } progress:nil success:^(NSURLSessionDataTask *task, NSData *data) {
+        response = (NSHTTPURLResponse *)task.response;
+        XCTAssertEqual(data.length, 0);
+        [done fulfill];
+    } failure:^(NSURLSessionDataTask *task, NSError *error) {
+        XCTFail(@"%@", error);
+        [done fulfill];
+    }];
+    [self waitForExpectations:@[done] timeout:10];
+    XCTAssertEqual(response.statusCode, 304);
+    XCTAssertEqualObjects([response valueForHTTPHeaderField:@"ETag"], @"\"2\"");
+    XCTAssertEqual(asked, 1);
+    manager.responseSerializer = old;
+    XCTAssertEqualObjects([self load:@"http://a.test:9/x" parameters:nil policy:NSURLRequestReturnCacheDataDontLoad headers:nil with:manager], @{ @"content": @1 });
+    [manager invalidateSessionCancelingTasks:YES resetSession:NO];
+    [server stop];
+}
+
+/// The parameters belong to the original URL too, also if the node has another path. A redirect there can't be mapped back.
+- (void)testURLCacheOfTheDomainWithParametersAndPath {
+    NSArray *paths = @[@"/x", @"/x?a=1"];
+    for (NSString *path in paths) {
+        HJNetworkConfig *config = [HJNetworkConfig config];
+        HJHTTPSessionManager *manager = [self cachingManagerWithConfig:config];
+        NSString *address = [_server.baseUrl stringByAppendingString:@"/other/path?node=1"];
+        config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+            HJDNSNode *node = [HJDNSNode new];
+            node.url = address;
+            return node;
+        };
+        [manager setDataTaskWillCacheResponseBlock:^NSCachedURLResponse *(NSURLSession *session, NSURLSessionDataTask *task, NSCachedURLResponse *response) {
+            return response;
+        }];
+        NSString *url = [@"http://a.test:9" stringByAppendingString:path];
+        NSDictionary *sent = [self load:url parameters:@{ @"p": @"1" } policy:NSURLRequestUseProtocolCachePolicy headers:nil with:manager];
+        XCTAssertEqualObjects(sent, @{ @"path": @"/other/path" });
+        XCTAssertEqualObjects([self load:url parameters:@{ @"p": @"1" } policy:NSURLRequestReturnCacheDataDontLoad headers:nil with:manager], sent, @"%@", path);
+        for (NSDictionary *other in @[@{ @"p": @"2" }, @{}]) {
+            XCTAssertEqualObjects([self load:url parameters:other policy:NSURLRequestReturnCacheDataDontLoad headers:nil with:manager],
+                                  @{ @"code": @(NSURLErrorResourceUnavailable) }, @"%@ %@", path, other);
+        }
+        [manager invalidateSessionCancelingTasks:YES resetSession:NO];
+    }
+}
+
+/// The app decides first, as without a node
+- (void)testAppDecidesWhatIsStored {
+    HJNetworkConfig *config = [HJNetworkConfig config];
+    HJHTTPSessionManager *manager = [self cachingManagerWithConfig:config];
+    NSDictionary *(^load)(NSString *, NSURLRequestCachePolicy) = ^(NSString *path, NSURLRequestCachePolicy policy) {
+        return [self load:[@"http://a.test:9" stringByAppendingString:path] parameters:nil policy:policy headers:nil with:manager];
+    };
+    NSDictionary *nothing = @{ @"code": @(NSURLErrorResourceUnavailable) };
+    __block NSInteger asked = 0;
+    [manager setDataTaskWillCacheResponseBlock:^NSCachedURLResponse *(NSURLSession *session, NSURLSessionDataTask *task, NSCachedURLResponse *response) {
+        asked++;
+        NSString *path = task.currentRequest.URL.path;
+        if ([path isEqualToString:@"/refused"]) return nil;
+        BOOL isForbidden = [path isEqualToString:@"/forbidden"];
+        return [[NSCachedURLResponse alloc] initWithResponse:response.response data:[@"{\"changed\":1}" dataUsingEncoding:NSUTF8StringEncoding]
+                                                    userInfo:@{ @"mine": @1 }
+                                               storagePolicy:isForbidden ? NSURLCacheStorageNotAllowed : NSURLCacheStorageAllowedInMemoryOnly];
+    }];
+    for (NSString *path in @[@"/refused", @"/forbidden"]) {
+        XCTAssertEqualObjects(load(path, NSURLRequestUseProtocolCachePolicy), @{ @"path": path });
+        XCTAssertEqualObjects(load(path, NSURLRequestReturnCacheDataDontLoad), nothing);
+    }
+    XCTAssertEqual(asked, 2);
+    XCTAssertEqualObjects(load(@"/changed", NSURLRequestUseProtocolCachePolicy), @{ @"path": @"/changed" });
+    XCTAssertEqualObjects(load(@"/changed", NSURLRequestReturnCacheDataDontLoad), @{ @"changed": @1 });
+    NSURLRequest *own = [NSURLRequest requestWithURL:[NSURL URLWithString:@"http://a.test:9/changed"]];
+    NSCachedURLResponse *stored = [config.sessionConfiguration.URLCache cachedResponseForRequest:own];
+    XCTAssertEqualObjects(stored.userInfo, @{ @"mine": @1 });
+    XCTAssertEqual(stored.storagePolicy, NSURLCacheStorageAllowedInMemoryOnly);
+    [manager invalidateSessionCancelingTasks:YES resetSession:NO];
+}
+
+/// The system does not use the answers of HEAD requests. What is stored for them would replace that of GET.
+- (void)testAnswerOfHEADIsNotStored {
+    HJHTTPSessionManager *manager = [self cachingManagerWithConfig:[HJNetworkConfig config]];
+    NSString *url = @"http://a.test:9/x";
+    NSDictionary *sent = [self load:url parameters:nil policy:NSURLRequestUseProtocolCachePolicy headers:nil with:manager];
+    XCTestExpectation *done = [self expectationWithDescription:@"HEAD"];
+    [manager HEAD:url parameters:nil headers:nil success:^(NSURLSessionDataTask *task) { [done fulfill]; } failure:nil];
+    [self waitForExpectations:@[done] timeout:10];
+    XCTAssertEqualObjects(sent, @{ @"path": @"/x" });
+    XCTAssertEqualObjects([self load:url parameters:nil policy:NSURLRequestReturnCacheDataDontLoad headers:nil with:manager], sent);
+    [manager invalidateSessionCancelingTasks:YES resetSession:NO];
+}
+
+/// Nothing tells which domain a request belongs to that the app has made or changed itself
+- (void)testRequestOfTheAppForARedirectIsNotStored {
+    HJTestServer *server = [HJTestServer serverWithHandler:^(HJTestServerRequest *request) {
+        HJTestServerResponse *response = [HJTestServerResponse JSON:@{ @"host": request.headers[@"host"] ?: @"" }];
+        response.headers = @{ @"Content-Type": @"application/json", @"Cache-Control": @"max-age=600", @"Location": @"/end" };
+        if ([request.path isEqualToString:@"/start"]) response.statusCode = 302;
+        return response;
+    }];
+    for (NSString *kind in @[@"new", @"host", @"path", @"same"]) {
+        HJNetworkConfig *config = [HJNetworkConfig config];
+        HJHTTPSessionManager *manager = [self cachingManagerWithConfig:config];
+        [self useNode:server.baseUrl with:config];
+        [manager setTaskWillPerformHTTPRedirectionBlock:^NSURLRequest *(NSURLSession *session, NSURLSessionTask *task, NSURLResponse *response, NSURLRequest *request) {
+            NSMutableURLRequest *changed = [kind isEqualToString:@"new"] ? [NSMutableURLRequest requestWithURL:request.URL] : [request mutableCopy];
+            if (![kind isEqualToString:@"path"] && ![kind isEqualToString:@"same"]) [changed setValue:@"b.test" forHTTPHeaderField:@"Host"];
+            if ([kind isEqualToString:@"path"]) changed.URL = [NSURL URLWithString:@"/other" relativeToURL:request.URL].absoluteURL;
+            [changed setValue:@"1" forHTTPHeaderField:@"X-Mine"];
+            return changed;
+        }];
+        NSDictionary *answer = [self load:@"http://a.test:9/start" parameters:nil policy:NSURLRequestUseProtocolCachePolicy headers:nil with:manager];
+        XCTAssertNotNil(answer[@"host"], @"%@ %@", kind, answer);
+        [NSThread sleepForTimeInterval:0.3];
+        for (NSString *base in @[@"http://a.test:9", @"http://b.test", server.baseUrl]) {
+            for (NSString *path in @[@"/start", @"/end", @"/other"]) {
+                NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:[base stringByAppendingString:path]]];
+                BOOL isStored = [config.sessionConfiguration.URLCache cachedResponseForRequest:request] != nil;
+                BOOL isRight = [kind isEqualToString:@"same"] && [request.URL.absoluteString isEqualToString:@"http://a.test:9/end"];
+                XCTAssertEqual(isStored, isRight, @"%@ %@%@", kind, base, path);
+            }
+        }
+        [manager invalidateSessionCancelingTasks:YES resetSession:NO];
+    }
+    [server stop];
+}
+
+/// Before: b.test got the answer for a.test when the app returned a new request in its block for redirects
+- (void)testNewRequestOfTheAppForARedirectKeepsDomainsApart {
+    HJTestServer *server = [HJTestServer serverWithHandler:^(HJTestServerRequest *request) {
+        HJTestServerResponse *response = [HJTestServerResponse JSON:@{ @"host": request.headers[@"host"] ?: @"" }];
+        response.headers = @{ @"Content-Type": @"application/json", @"Cache-Control": @"max-age=600", @"Location": @"/me" };
+        if ([request.path isEqualToString:@"/move"]) response.statusCode = 302;
+        return response;
+    }];
+    HJNetworkConfig *config = [HJNetworkConfig config];
+    HJHTTPSessionManager *manager = [self cachingManagerWithConfig:config];
+    [self useNode:server.baseUrl with:config];
+    [manager setTaskWillPerformHTTPRedirectionBlock:^NSURLRequest *(NSURLSession *session, NSURLSessionTask *task, NSURLResponse *response, NSURLRequest *request) {
+        NSMutableURLRequest *new = [NSMutableURLRequest requestWithURL:request.URL];
+        new.allHTTPHeaderFields = request.allHTTPHeaderFields;
+        return new;
+    }];
+    for (NSString *host in @[@"a.test", @"b.test", @"a.test"]) {
+        NSDictionary *answer = [self load:[NSString stringWithFormat:@"http://%@/move", host] parameters:nil
+                                   policy:NSURLRequestUseProtocolCachePolicy headers:nil with:manager];
+        XCTAssertEqualObjects(answer, @{ @"host": host });
+        [NSThread sleepForTimeInterval:0.3];
+    }
+    XCTAssertEqual(server.requests.count, 6);
+    [manager invalidateSessionCancelingTasks:YES resetSession:NO];
+    [server stop];
+}
+
+/// Nothing is sent, so only what is stored for the domain itself may be found
+- (void)testOnlyTheURLCacheOfTheDomainWithoutLoading {
+    HJNetworkConfig *config = [HJNetworkConfig config];
+    config.sessionConfiguration = HJTestCachingConfiguration();
+    config.useDNS = YES;
+    NSString *baseUrl = _server.baseUrl;
+    config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+        NSURLComponents *components = [NSURLComponents componentsWithString:url];
+        if (![components.host hasSuffix:@".test"]) return nil;
+        HJDNSNode *node = [HJDNSNode new];
+        node.host = components.host;
+        node.url = [baseUrl stringByAppendingFormat:@"%@%@", components.path, components.query ? [@"?" stringByAppendingString:components.query] : @""];
+        return node;
+    };
+    HJHTTPSessionManager *manager = [HJHTTPSessionManager manager:config];
+    manager.requestSerializer.cachePolicy = NSURLRequestReturnCacheDataDontLoad;
+    for (NSString *base in @[baseUrl, @"http://a.test"]) {
+        NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:[base stringByAppendingString:@"/x"]]];
+        NSURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:request.URL statusCode:200 HTTPVersion:@"HTTP/1.1"
+                                                           headerFields:@{ @"Content-Type": @"application/json" }];
+        NSData *data = [NSJSONSerialization dataWithJSONObject:@{ @"from": base } options:0 error:nil];
+        [config.sessionConfiguration.URLCache storeCachedResponse:[[NSCachedURLResponse alloc] initWithResponse:response data:data] forRequest:request];
+        id answer = [self get:@"http://a.test/x" with:manager headers:nil];
+        if (base == baseUrl) XCTAssertEqual([answer isKindOfClass:NSError.class] ? [answer code] : 0, NSURLErrorResourceUnavailable, @"%@", answer);
+        else XCTAssertEqualObjects(answer, @{ @"from": base });
+    }
+    XCTAssertEqual(_server.requests.count, 0);
+    [manager invalidateSessionCancelingTasks:YES resetSession:NO];
 }
 
 - (void)testConcurrentHosts {
@@ -480,6 +806,134 @@
     [self get:@"http://a.test/start" with:_manager headers:nil];
     XCTAssertNil(seen);
     XCTAssertEqualObjects(_server.requests.lastObject.headers[@"host"], @"own.test");
+}
+
+/// [M12] Bad DNS node with invalid url must not inject node.host as Host header.
+- (void)testInvalidDNSNodeDoesNotInjectHostHeader {
+    _config.useDNS = YES;
+    _config.dnsNodeBlock = ^HJDNSNode *(NSString *original) {
+        HJDNSNode *node = [HJDNSNode new];
+        node.url = @"http://[";
+        node.host = @"spoofed.test";
+        return node;
+    };
+    XCTAssertEqualObjects([self get:@"/z" with:_manager headers:nil], @{ @"path": @"/z" });
+    XCTAssertNotEqualObjects(_server.requests.lastObject.headers[@"host"], @"spoofed.test");
+}
+
+/// [H3] HTTPDNS IP rewrite in HJHTTPSessionManager must isolate cookies by logical domain.
+- (void)testHTTPDNSCookieIsolation {
+    HJTestServer *cookieServer = [HJTestServer serverWithHandler:^HJTestServerResponse *(HJTestServerRequest *request) {
+        if ([request.path isEqualToString:@"/login"]) {
+            HJTestServerResponse *resp = [HJTestServerResponse JSON:@{ @"ok": @1 }];
+            resp.headers = @{ @"Content-Type": @"application/json", @"Set-Cookie": @"token=secretA; Path=/" };
+            return resp;
+        }
+        return [HJTestServerResponse JSON:@{ @"cookie": request.headers[@"cookie"] ?: @"" }];
+    }];
+    HJNetworkConfig *cfg = [HJNetworkConfig config];
+    cfg.sessionConfiguration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.useDNS = YES;
+    NSString *base = cookieServer.baseUrl;
+    cfg.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+        NSURL *u = [NSURL URLWithString:url];
+        if (![u.host isEqualToString:@"alpha.test"] && ![u.host isEqualToString:@"beta.test"]) return nil;
+        HJDNSNode *node = [HJDNSNode new];
+        node.url = [url stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"http://%@", u.host] withString:base];
+        node.host = u.host;
+        return node;
+    };
+    HJHTTPSessionManager *mgr = [HJHTTPSessionManager manager:cfg];
+    XCTAssertEqualObjects([self get:@"http://alpha.test/login" with:mgr headers:nil], @{ @"ok": @1 });
+    NSDictionary *alphaRes = [self get:@"http://alpha.test/check" with:mgr headers:nil];
+    XCTAssertTrue([alphaRes[@"cookie"] containsString:@"token=secretA"]);
+    NSDictionary *betaRes = [self get:@"http://beta.test/check" with:mgr headers:nil];
+    XCTAssertFalse([betaRes[@"cookie"] containsString:@"token=secretA"], @"cookie leaked to beta.test");
+    XCTAssertEqual([mgr.session.configuration.HTTPCookieStorage cookiesForURL:[NSURL URLWithString:base]].count, 0U);
+    [mgr invalidateSessionCancelingTasks:YES resetSession:NO];
+    [cookieServer stop];
+}
+
+/// Answers with the cookies it gets, /set with new ones, /away with a redirect
+- (HJTestServer *)cookieServer {
+    return [HJTestServer serverWithHandler:^(HJTestServerRequest *request) {
+        HJTestServerResponse *response = [HJTestServerResponse JSON:@{ @"cookie": request.headers[@"cookie"] ?: @"" }];
+        if ([request.path isEqualToString:@"/set"]) {
+            response.headers = @{ @"Content-Type": @"application/json", @"Set-Cookie": @"new=1; Path=/, newsafe=1; Path=/; Secure" };
+        } else if ([request.path isEqualToString:@"/away"]) {
+            response = [HJTestServerResponse status:302 body:nil];
+            response.headers = @{ @"Location": @"/check" };
+        }
+        return response;
+    }];
+}
+
+/// Its addresses at `base` go to the server
+- (HJHTTPSessionManager *)managerWithBase:(NSString *)base to:(HJTestServer *)server headers:(NSDictionary *)headers {
+    HJNetworkConfig *config = [HJNetworkConfig config];
+    config.sessionConfiguration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.sessionConfiguration.HTTPAdditionalHeaders = headers;
+    config.useDNS = YES;
+    NSString *address = server.baseUrl;
+    config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+        if ([url hasPrefix:address]) return nil;
+        HJDNSNode *node = [HJDNSNode new];
+        node.url = [url stringByReplacingOccurrencesOfString:base withString:address];
+        node.host = [NSURL URLWithString:url].host;
+        return node;
+    };
+    return [HJHTTPSessionManager manager:config];
+}
+
+- (void)storeCookies:(NSString *)cookies ofURL:(NSString *)url in:(HJHTTPSessionManager *)manager {
+    NSURL *URL = [NSURL URLWithString:url];
+    [manager.session.configuration.HTTPCookieStorage setCookies:[NSHTTPCookie cookiesWithResponseHeaderFields:@{ @"Set-Cookie": cookies } forURL:URL]
+                                                         forURL:URL mainDocumentURL:nil];
+}
+
+/// A Secure cookie must not go over http because the address was https before DNS. The rest is as without DNS.
+- (void)testCookiesFollowTheSchemeThatIsUsedWithDNS {
+    HJTestServer *server = [self cookieServer];
+    NSMutableArray<NSSet *> *stored = [NSMutableArray array];
+    for (NSString *base in @[@"https://alpha.test", server.baseUrl]) {
+        HJHTTPSessionManager *manager = [self managerWithBase:base to:server headers:nil];
+        NSString *host = [NSURL URLWithString:base].host;
+        [self storeCookies:@"safe=1; Path=/; Secure, plain=1; Path=/" ofURL:[NSString stringWithFormat:@"https://%@/", host] in:manager];
+        for (NSString *path in @[@"/check", @"/away"]) {
+            NSDictionary *answer = [self get:[base stringByAppendingString:path] with:manager headers:nil];
+            XCTAssertEqualObjects(answer, @{ @"cookie": @"plain=1" }, @"%@%@", base, path);
+        }
+        [self get:[base stringByAppendingString:@"/set"] with:manager headers:nil];
+        NSMutableSet *names = [NSMutableSet set];
+        for (NSHTTPCookie *cookie in manager.session.configuration.HTTPCookieStorage.cookies) [names addObject:cookie.name];
+        [stored addObject:names];
+        [manager invalidateSessionCancelingTasks:YES resetSession:NO];
+    }
+    XCTAssertEqualObjects(stored[0], stored[1]);
+    XCTAssertTrue([stored[0] containsObject:@"new"]);
+    [server stop];
+}
+
+/// Before: with DNS the cookies of the storage replaced it
+- (void)testCookieHeaderOfTheSessionWithDNS {
+    HJTestServer *server = [self cookieServer];
+    NSMutableArray *seen = [NSMutableArray array];
+    for (NSString *base in @[@"http://alpha.test", server.baseUrl]) {
+        HJHTTPSessionManager *manager = [self managerWithBase:base to:server headers:@{ @"cookie": @"static=1" }];
+        [self storeCookies:@"jar=1; Path=/" ofURL:[base stringByAppendingString:@"/"] in:manager];
+        NSMutableArray *answers = [NSMutableArray array];
+        for (NSString *path in @[@"/check", @"/away"]) {
+            [answers addObject:[self get:[base stringByAppendingString:path] with:manager headers:nil]];
+        }
+        [answers addObject:[[self get:[base stringByAppendingString:@"/check"] with:manager headers:@{ @"Cookie": @"own=1" }][@"cookie"]
+                            componentsSeparatedByString:@"; "].firstObject];
+        [seen addObject:answers];
+        [manager invalidateSessionCancelingTasks:YES resetSession:NO];
+    }
+    XCTAssertEqualObjects(seen[0][0], @{ @"cookie": @"static=1" });
+    XCTAssertEqualObjects(seen[0][2], @"own=1");
+    XCTAssertEqualObjects(seen[0], seen[1], @"as without DNS");
+    [server stop];
 }
 
 @end

@@ -95,9 +95,9 @@ let package = Package(
         .testTarget(name: "HJNetworkProtocolTests", dependencies: ["HJNetworkProtocol", "HJNetworkCommon", "HJTestSupport", afNetworking]),
         .testTarget(name: "HJNetworkWebViewTests", dependencies: ["HJNetworkWebView", "HJNetworkProtocol", "HJNetworkCommon", "HJTestSupport", afNetworking]),
         .testTarget(name: "HJNetworkWebViewInterceptTests", dependencies: ["HJNetworkWebViewIntercept", "HJNetworkProtocol", "HJNetworkCommon", "HJTestSupport", afNetworking]),
-        .testTarget(name: "HJNetworkDefaultTests", dependencies: ["HJNetworkDefault", "HJNetworkProtocol", "HJNetworkCommon", "HJTestSupport", afNetworking]),
+        .testTarget(name: "HJNetworkDefaultTests", dependencies: ["HJNetworkDefault", "HJNetworkDNS", "HJNetworkProtocol", "HJNetworkCommon", "HJTestSupport", afNetworking]),
         .testTarget(name: "HJNetworkDownloadTests", dependencies: ["HJNetworkDownload", "HJNetworkCommon", "HJTestSupport", afNetworking]),
-        .testTarget(name: "HJNetworkRequestTests", dependencies: ["HJNetworkRequest", "HJNetworkCommon", "HJNetworkCache", "HJNetworkDownload", "HJTestSupport", afNetworking, hjCache]),
+        .testTarget(name: "HJNetworkRequestTests", dependencies: ["HJNetwork", "HJNetworkRequest", "HJNetworkCommon", "HJNetworkCache", "HJNetworkDownload", "HJTestSupport", afNetworking, hjCache]),
         // Without Cache
         .testTarget(name: "HJNetworkRequestOnlyTests", dependencies: ["HJNetworkRequest", "HJNetworkCommon", "HJTestSupport", afNetworking]),
         .testTarget(name: "HJNetworkRetryRequestTests", dependencies: ["HJNetworkRetryRequest", "HJNetworkRequest", "HJNetworkCommon", "HJTestSupport", afNetworking, hjTask]),

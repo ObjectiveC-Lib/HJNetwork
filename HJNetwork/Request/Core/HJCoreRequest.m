@@ -49,7 +49,6 @@ static NSString *const HJResultOfThreadKey = @"com.hj.request.result";
 @property (atomic, strong) HJRequestResult *result;
 @property (atomic, strong, readwrite) NSURLSessionTask *currentTask;
 @property (atomic, strong, readwrite) id currentRun;
-@property (nonatomic, strong) id startedRun;
 @property (atomic, weak) HJNetworkAgent *runningAgent;
 @property (atomic, assign) BOOL stopped;
 @end
@@ -57,6 +56,8 @@ static NSString *const HJResultOfThreadKey = @"com.hj.request.result";
 @implementation HJCoreRequest {
     /// Changes of the run: started again on one thread while another one has just made the task. Zero is unlocked.
     os_unfair_lock _runLock;
+    /// Guards _requestAccessories independently of _runLock (never nested).
+    os_unfair_lock _accessoriesLock;
     /// Counts the runs: unlike currentRun it stays the same when a run gets its task
     NSUInteger _runCount;
     /// The current run has replaced the target file, guarded by _runLock.
@@ -70,6 +71,7 @@ static NSString *const HJResultOfThreadKey = @"com.hj.request.result";
 
 @synthesize delegate = _delegate;
 @synthesize loadMore = _loadMore;
+@synthesize requestAccessories = _requestAccessories;
 
 - (void)setDelegate:(id<HJRequestDelegate>)delegate {
     os_unfair_lock_lock(&_runLock);
@@ -213,24 +215,79 @@ static NSString *const HJResultOfThreadKey = @"com.hj.request.result";
     self.successCompletionBlock = nil;
     self.failureCompletionBlock = nil;
     self.uploadProgressBlock = nil;
+    self.resumableDownloadProgressBlock = nil;
+}
+
+- (NSMutableArray<id<HJRequestAccessory>> *)requestAccessories {
+    os_unfair_lock_lock(&_accessoriesLock);
+    NSMutableArray<id<HJRequestAccessory>> *copy = [_requestAccessories mutableCopy];
+    os_unfair_lock_unlock(&_accessoriesLock);
+    return copy;
+}
+
+- (void)setRequestAccessories:(NSMutableArray<id<HJRequestAccessory>> *)requestAccessories {
+    NSMutableArray<id<HJRequestAccessory>> *copy = requestAccessories ? [requestAccessories mutableCopy] : nil;
+    // Released after the lock, here and below: the dealloc of an accessory is code of the app and can use the request
+    NS_VALID_UNTIL_END_OF_SCOPE NSMutableArray<id<HJRequestAccessory>> *old = nil;
+    os_unfair_lock_lock(&_accessoriesLock);
+    old = _requestAccessories;
+    _requestAccessories = copy;
+    os_unfair_lock_unlock(&_accessoriesLock);
 }
 
 - (void)addAccessory:(id<HJRequestAccessory>)accessory {
-    if (!self.requestAccessories) {
-        self.requestAccessories = [NSMutableArray array];
+    if (!accessory) return;
+    os_unfair_lock_lock(&_accessoriesLock);
+    if (!_requestAccessories) _requestAccessories = [NSMutableArray array];
+    [_requestAccessories addObject:accessory];
+    os_unfair_lock_unlock(&_accessoriesLock);
+}
+
+- (NSArray<id<HJRequestAccessory>> *)accessoriesSnapshot {
+    os_unfair_lock_lock(&_accessoriesLock);
+    NSArray<id<HJRequestAccessory>> *snapshot = [_requestAccessories copy];
+    os_unfair_lock_unlock(&_accessoriesLock);
+    return snapshot;
+}
+
+- (void)removeAccessory:(id<HJRequestAccessory>)accessory {
+    if (!accessory) return;
+    NS_VALID_UNTIL_END_OF_SCOPE id<HJRequestAccessory> removed = accessory;
+    os_unfair_lock_lock(&_accessoriesLock);
+    [_requestAccessories removeObjectIdenticalTo:removed];
+    os_unfair_lock_unlock(&_accessoriesLock);
+}
+
+- (void)replaceSingleRunAccessory:(id<HJRequestAccessory>)accessory ofClass:(Class)cls {
+    if (!accessory) return;
+    NS_VALID_UNTIL_END_OF_SCOPE NSArray<id<HJRequestAccessory>> *old = nil;
+    os_unfair_lock_lock(&_accessoriesLock);
+    old = [_requestAccessories copy];
+    if (!_requestAccessories) {
+        _requestAccessories = [NSMutableArray array];
+    } else if (cls) {
+        for (NSInteger i = (NSInteger)_requestAccessories.count - 1; i >= 0; i--) {
+            if ([_requestAccessories[(NSUInteger)i] isKindOfClass:cls]) {
+                [_requestAccessories removeObjectAtIndex:(NSUInteger)i];
+            }
+        }
     }
-    [self.requestAccessories addObject:accessory];
+    [_requestAccessories addObject:accessory];
+    os_unfair_lock_unlock(&_accessoriesLock);
 }
 
 #pragma mark - Request Action
 
 - (void)start {
+    [self startWithBypassCacheRead:NO];
+}
+
+- (void)startWithBypassCacheRead:(BOOL)bypassCacheRead {
     id run = [NSObject new];
     [self beginRun:run];
-    HJNotifyAccessories(self.requestAccessories, @selector(requestWillStart:), self);
+    HJNotifyAccessories([self accessoriesSnapshot], @selector(requestWillStart:), self);
     if (self.currentRun != run) return;  // started again by an accessory
-    self.startedRun = run;
-    [self.networkAgent addRequest:self];
+    [self.networkAgent addRequest:self run:run bypassCacheRead:bypassCacheRead];
 }
 
 - (void)stop {
@@ -265,7 +322,7 @@ static NSString *const HJResultOfThreadKey = @"com.hj.request.result";
         return;
     }
 
-    if (running) HJNotifyAccessories(self.requestAccessories, @selector(requestWillStop:), self);
+    if (running) HJNotifyAccessories([self accessoriesSnapshot], @selector(requestWillStop:), self);
     // An accessory or another thread can have started it again or set them for the next run: the agent compares the
     // run again
     os_unfair_lock_lock(&_runLock);
@@ -275,7 +332,7 @@ static NSString *const HJResultOfThreadKey = @"com.hj.request.result";
     }
     os_unfair_lock_unlock(&_runLock);
     [agent cancelRunNumber:number ofRequest:self task:task];
-    if (running) HJNotifyAccessories(self.requestAccessories, @selector(requestDidStop:), self);
+    if (running) HJNotifyAccessories([self accessoriesSnapshot], @selector(requestDidStop:), self);
 }
 
 - (BOOL)isRunNumber:(NSUInteger)number {
@@ -327,20 +384,56 @@ static NSString *const HJResultOfThreadKey = @"com.hj.request.result";
     };
 }
 
+- (void)lockedWillBeginRun {
+}
+
 - (void)beginRun:(id)run {
+    // Released after the lock, also in the methods below: an answer can have objects of the app, whose dealloc can use
+    // this request
+    NS_VALID_UNTIL_END_OF_SCOPE HJRequestResult *oldResult = nil;
+    NS_VALID_UNTIL_END_OF_SCOPE id oldRun = nil;
+    NS_VALID_UNTIL_END_OF_SCOPE NSURLSessionTask *oldTask = nil;
     os_unfair_lock_lock(&_runLock);
+    oldResult = self.result;
+    oldRun = self.currentRun;
+    oldTask = self.currentTask;
     self.currentTask = nil;
     self.currentRun = run;
     _runCount++;
     _downloadCommitted = NO;
     self.stopped = NO;
+    [self lockedWillBeginRun];
+    os_unfair_lock_unlock(&_runLock);
+}
+
+- (HJRequestRunState)stateOfRun:(id)run {
+    os_unfair_lock_lock(&_runLock);
+    HJRequestRunState state;
+    if (self.currentRun != run) {
+        state = HJRequestRunStateReplaced;
+    } else if (self.stopped) {
+        state = HJRequestRunStateStopped;
+    } else {
+        state = HJRequestRunStateActive;
+    }
+    os_unfair_lock_unlock(&_runLock);
+    return state;
+}
+
+- (void)setRunningAgent:(HJNetworkAgent *)agent forRun:(id)run {
+    os_unfair_lock_lock(&_runLock);
+    if (self.currentRun == run) self.runningAgent = agent;
     os_unfair_lock_unlock(&_runLock);
 }
 
 - (BOOL)continueRun:(id)run withTask:(NSURLSessionTask *)task {
+    NS_VALID_UNTIL_END_OF_SCOPE id oldRun = nil;
+    NS_VALID_UNTIL_END_OF_SCOPE NSURLSessionTask *oldTask = nil;
     os_unfair_lock_lock(&_runLock);
     BOOL current = self.currentRun == run;
     if (current) {
+        oldRun = self.currentRun;
+        oldTask = self.currentTask;
         self.currentTask = task;
         self.currentRun = task;
     }
@@ -349,8 +442,12 @@ static NSString *const HJResultOfThreadKey = @"com.hj.request.result";
 }
 
 - (void)setResult:(HJRequestResult *)result ofRun:(id)run {
+    NS_VALID_UNTIL_END_OF_SCOPE HJRequestResult *oldResult = nil;
     os_unfair_lock_lock(&_runLock);
-    if (self.currentRun == run) self.result = result;
+    if (self.currentRun == run) {
+        oldResult = self.result;
+        self.result = result;
+    }
     os_unfair_lock_unlock(&_runLock);
 }
 
@@ -371,6 +468,7 @@ static NSString *const HJResultOfThreadKey = @"com.hj.request.result";
 
 - (void)finishRun:(id)run succeed:(BOOL)succeed {
     NSAssert(NSThread.isMainThread, @"callbacks belong on the main queue");
+    NS_VALID_UNTIL_END_OF_SCOPE id oldRun = nil;
     os_unfair_lock_lock(&_runLock);
     BOOL current = self.currentRun == run;
     BOOL stopped = self.stopped;
@@ -378,6 +476,7 @@ static NSString *const HJResultOfThreadKey = @"com.hj.request.result";
     HJRequestResult *result = self.result;
     NSArray<HJGroupCompletionBlock> *groupCompletions = nil;
     if (current) {
+        oldRun = self.currentRun;
         self.currentRun = nil;
         groupCompletions = _groupCompletions;
         _groupCompletions = nil;
@@ -396,7 +495,6 @@ static NSString *const HJResultOfThreadKey = @"com.hj.request.result";
     // Cleared before any method of the app is called: this breaks the retain cycle, and each of them can start the
     // request again with new blocks, which belong to the new run.
     HJRequestCompletionBlock completion = succeed ? self.successCompletionBlock : self.failureCompletionBlock;
-    self.resumableDownloadProgressBlock = nil;
     [self clearCompletionBlock];
     id<HJRequestDelegate> lastDelegate = self.delegate;
     
@@ -412,7 +510,7 @@ static NSString *const HJResultOfThreadKey = @"com.hj.request.result";
         }
     };
 
-    if (!stopped) HJNotifyAccessories(self.requestAccessories, @selector(requestWillStop:), self);
+    if (!stopped) HJNotifyAccessories([self accessoriesSnapshot], @selector(requestWillStop:), self);
     report(^{
         if (succeed) {
             [self requestCompleteFilter];
@@ -433,7 +531,7 @@ static NSString *const HJResultOfThreadKey = @"com.hj.request.result";
     for (HJGroupCompletionBlock groupCompletion in groupCompletions) report(^{ groupCompletion(self, succeed); });
     if (completion) report(^{ completion(self); });
     
-    if (!stopped) HJNotifyAccessories(self.requestAccessories, @selector(requestDidStop:), self);
+    if (!stopped) HJNotifyAccessories([self accessoriesSnapshot], @selector(requestDidStop:), self);
 }
 
 - (void)startWithCompletionBlockWithSuccess:(HJRequestCompletionBlock)success

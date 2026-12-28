@@ -49,25 +49,18 @@
 }
 
 - (void)startTask {
-    __weak typeof(self) _self = self;
+    // 在这里取出：对象再次提交后，这两个属性属于新的一轮，旧的结果不能交给它
+    HJTaskProgressHandler taskProgress = self.taskProgress;
+    HJTaskCompletionHandler taskCompletion = self.taskCompletion;
     
     self.uploadProgressBlock = ^(NSProgress * _Nonnull progress) {
-        __strong typeof(_self) self = _self;
-        if (self.taskProgress) {
-            self.taskProgress(progress);
-        }
+        if (taskProgress) taskProgress(progress);
     };
     
     [self startWithCompletionBlockWithSuccess:^(__kindof HJCoreRequest * _Nonnull request) {
-        __strong typeof(_self) self = _self;
-        if (self.taskCompletion) {
-            self.taskCompletion(request.responseJSONObject, nil);
-        }
+        if (taskCompletion) taskCompletion(request.responseJSONObject, nil);
     } failure:^(__kindof HJCoreRequest * _Nonnull request) {
-        __strong typeof(_self) self = _self;
-        if (self.taskCompletion) {
-            self.taskCompletion(nil, request.error);
-        }
+        if (taskCompletion) taskCompletion(nil, request.error);
     }];
 }
 

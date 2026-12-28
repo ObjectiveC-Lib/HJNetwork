@@ -251,15 +251,80 @@ static NSString *HJFolderKey(NSString *path) {
     });
 }
 
+/// Recursively snapshots mutable Foundation values and collections into immutable copies so the caller cannot mutate
+/// them before background disk archiving runs. Guards against cycles with `visited`.
+static id HJImmutableSnapshot(id object, NSHashTable *visited) {
+    if (!object) return nil;
+    if ([object isKindOfClass:[NSData class]]) return [(NSData *)object copy];
+    if ([object isKindOfClass:[NSString class]]) return [(NSString *)object copy];
+    if ([object isKindOfClass:[NSAttributedString class]]) return [(NSAttributedString *)object copy];
+    if ([object isKindOfClass:[NSIndexSet class]]) return [(NSIndexSet *)object copy];
+    if ([object isKindOfClass:[NSCharacterSet class]]) return [(NSCharacterSet *)object copy];
+
+    BOOL isArray = [object isKindOfClass:[NSArray class]];
+    BOOL isDict = !isArray && [object isKindOfClass:[NSDictionary class]];
+    BOOL isSet = !isArray && !isDict && [object isKindOfClass:[NSSet class]];
+    BOOL isOrderedSet = !isArray && !isDict && !isSet && [object isKindOfClass:[NSOrderedSet class]];
+    if (!isArray && !isDict && !isSet && !isOrderedSet) return object;
+
+    if ([visited containsObject:object]) return object;
+    [visited addObject:object];
+
+    id result = object;
+    if (isArray) {
+        NSArray *array = object;
+        NSMutableArray *copied = [NSMutableArray arrayWithCapacity:array.count];
+        for (id item in array) [copied addObject:HJImmutableSnapshot(item, visited)];
+        result = [copied copy];
+    } else if (isDict) {
+        NSDictionary *dict = object;
+        NSMutableDictionary *copied = [NSMutableDictionary dictionaryWithCapacity:dict.count];
+        [dict enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
+            id keyCopy = [key conformsToProtocol:@protocol(NSCopying)] ? [key copy] : key;
+            copied[keyCopy] = HJImmutableSnapshot(value, visited);
+        }];
+        result = [copied copy];
+    } else if (isSet) {
+        NSSet *set = object;
+        NSMutableSet *copied = [NSMutableSet setWithCapacity:set.count];
+        for (id item in set) [copied addObject:HJImmutableSnapshot(item, visited)];
+        result = [copied copy];
+    } else if (isOrderedSet) {
+        NSOrderedSet *orderedSet = object;
+        NSMutableOrderedSet *copied = [NSMutableOrderedSet orderedSetWithCapacity:orderedSet.count];
+        for (id item in orderedSet) [copied addObject:HJImmutableSnapshot(item, visited)];
+        result = [copied copy];
+    }
+
+    [visited removeObject:object];
+    return result;
+}
+
+static NSSet<Class> *HJExtendedDataAllowedClasses(void) {
+    static NSSet<Class> *classes = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        classes = [NSSet setWithObjects:
+                   [NSDictionary class], [NSArray class], [NSSet class], [NSOrderedSet class],
+                   [NSString class], [NSNumber class], [NSDate class], [NSData class],
+                   [NSURL class], [NSUUID class], [NSNull class], [NSError class],
+                   [NSIndexSet class], [NSValue class], [NSLocale class], [NSAttributedString class], nil];
+    });
+    return classes;
+}
+
 - (nullable id)extendedDataForKey:(NSString *)key {
     NSData *data = [self entryForKey:key].extendedData;
     if (!data) return nil;
     
-    // Any class is possible here. Unlike unarchiveObjectWithData: this does not throw on damaged data.
-    NSKeyedUnarchiver *unarchiver = [[NSKeyedUnarchiver alloc] initForReadingFromData:data error:nil];
-    unarchiver.requiresSecureCoding = NO;
-    id extendedData = [unarchiver decodeTopLevelObjectForKey:NSKeyedArchiveRootObjectKey error:nil];
+    NSError *error = nil;
+    NSKeyedUnarchiver *unarchiver = [[NSKeyedUnarchiver alloc] initForReadingFromData:data error:&error];
+    unarchiver.requiresSecureCoding = YES;
+    id extendedData = [unarchiver decodeTopLevelObjectOfClasses:HJExtendedDataAllowedClasses()
+                                                         forKey:NSKeyedArchiveRootObjectKey
+                                                          error:&error];
     [unarchiver finishDecoding];
+    if (!extendedData) HJLog(nil, @"Cache: the extended data of %@ cannot be read, error = %@", key, error);
     return extendedData;
 }
 
@@ -281,8 +346,8 @@ static NSString *HJFolderKey(NSString *path) {
         return;
     }
     
-    // The disk is written later, the caller may change its mutable data before
-    if ([(id)object isKindOfClass:[NSData class]]) object = [(NSData *)object copy];
+    // The disk is written later, the caller may change mutable values or nested collections before
+    object = HJImmutableSnapshot(object, [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality]);
     [self changeKey:key to:[[HJNetworkCacheEntry alloc] initWithObject:object extendedData:archivedData] completion:nil];
 }
 

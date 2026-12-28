@@ -96,7 +96,7 @@ WKWebView *webView = [[WKWebView alloc] initWithFrame:CGRectZero configuration:c
 
 ### 拦截 WKWebView 的 http、https 请求
 
-WebKit 没有公开的方法拦截 http、https，需要用到私有 API，有 App Store 审核被拒的风险，所以放在单独的模块 `HJNetwork/WebViewIntercept`（SPM 为 `HJNetworkWebViewIntercept`）里。不添加它，App 里就没有这些代码。添加后在主线程手动开启，对所有 WebView 生效：
+WebKit 没有公开的方法拦截 http、https，需要用到私有 API，有 App Store 审核被拒的风险，且随时可能随 iOS 版本更新失效，所以放在单独的模块 `HJNetwork/WebViewIntercept`（SPM 为 `HJNetworkWebViewIntercept`）里。不添加它，App 里就没有这些代码。添加后在主线程手动开启，对所有 WebView 生效：
 
 ```objc
 [HJProtocolManager registerProtocol:[MyURLProtocol class]];
@@ -104,6 +104,24 @@ BOOL supported = [WKWebView registerHTTPInterceptForScheme:@"https"]; // 系统�
 ```
 
 拦截期间，网页 POST 请求的 body 会丢失。用 `unregisterHTTPInterceptForScheme:` 关闭。
+
+### `HJURLProtocol` 与系统的差异
+
+经过 `HJURLProtocol` 的请求，App 在会话代理的重定向方法里传 `nil` 拒绝跳转时，任务以 `NSCocoaErrorDomain` 3072（已取消）失败。不经过它时，系统会返回那个 3xx 响应。
+
+### HTTPDNS 与 HTTPS IP 直连限制说明
+
+使用 `HJDNSResolveManager`（或自定义 `dnsNodeBlock`）将域名替换为 IP 直连时：
+
+- **Cookie 隔离**：库会自动按原始逻辑域名读写对应会话的 `HTTPCookieStorage`（覆盖 `HJURLProtocol`、`HJHTTPSessionManager`、`HJDownloadSessionManager`、`HJNetworkAgent`），防止同 IP 下多个域名互相串用 Cookie。是否发送、保存带 `Secure` 的 Cookie 按实际连接判断：`https` 地址映射到 `http` 节点时不发送。
+- **系统的 URL 缓存**：换成节点地址的请求不读 `NSURLCache`，因为系统只按 URL 缓存，同一个节点上的不同域名会读到对方的响应。`HJHTTPSessionManager`、`HJDownloadSessionManager` 和 `HJNetworkAgent` 把响应按原地址存进会话的 `URLCache`，缓存策略是 `NSURLRequestReturnCacheDataDontLoad` 的请求可以读到，这时 `response.URL` 是节点地址。会跳转的旧地址、`HEAD` 请求、带 `Vary: *` 的响应和没有内容的响应（例如 304）除外；`Vary` 指定的请求头和保存时不同时，系统仍会联网，连接原地址。需要直接使用缓存时用 `HJBaseRequest` 的 `cacheTimeInSeconds`，它按原地址缓存。
+- **`HJURLProtocol` 与 URL 缓存**：任务的 `currentRequest.URL` 是节点地址（重定向后除外，这时是原域名的地址），系统把响应存在这个地址下。经过 `HJURLProtocol` 的请求不使用这些内容，所以 `NSURLRequestReturnCacheDataDontLoad` 的请求读不到之前经过节点取得的响应，会失败。直接请求节点地址时，不论是否经过 `HJURLProtocol`，只要用同一个 `URLCache`，就可能读到某个域名的响应，应使用另一个 `URLCache`。
+- **`http://a.test@1.2.3.4/path` 写法**：表示连接这个 IP、`Host` 用 `a.test`。这种请求不读写系统的 URL 缓存，每次都联网；缓存策略是 `NSURLRequestReturnCacheDataDontLoad` 时会失败。如果 App 不使用 DNS 请求过同一个地址，`HJHTTPSessionManager`、`HJDownloadSessionManager` 和 `HJNetworkAgent` 的这种请求可能读到那时保存的内容。地址里没有用户名、`dnsNodeBlock` 只指定另一个 `host` 时也一样，经过 `HJURLProtocol` 时也可能读到。带密码的 `user:password@host` 是普通的登录信息，不受影响。已知限制：`HJHTTPSessionManager`、`HJDownloadSessionManager` 和 `HJNetworkAgent` 从 `http://a.test@1.2.3.4/path` 跳到同一个 IP 的 `http://b.test@1.2.3.4/path` 时，仍发送 `Host: a.test`。
+- **App 自己设置的 `Host`**：优先于节点的 `host`，在同一个服务器内跳转后保留，跳到其他域名、服务器、端口或协议时去掉。在重定向方法里把地址改到其他服务器时，要同时去掉或修改 `Host`。`https` 的证书也按它校验。直接请求 IP（`http://1.2.3.4/path`）时有两点和系统相同：系统只按 URL 缓存，`Host` 不同的请求可能读到对方的响应；`HJURLProtocol` 的 `dnsNodeBlock` 对这个地址返回 `nil` 时，跳到其他服务器也会带上这个 `Host`。
+- **升级后清理缓存**：从 2.x 升级后，第一次启动时调用一次 `[NSURLCache.sharedURLCache removeAllCachedResponses]`，自己设置的 `URLCache` 也一样，清掉旧版本存下的内容。
+- **节点地址**：必须是带主机名的 `http`、`https` 地址，例如 `https://1.2.3.4/path`，否则按原地址请求并输出日志。
+- **断点续传**：`resumableDownloadPath` 的断点只在节点不变时使用，换了节点就从头下载。`HJDownloadSessionManager` 在服务器返回强 `ETag` 时，换了节点也能续传。
+- **HTTPS SNI 协议限制**：URLSession 连接字面 IP 时无法将原始逻辑域名写入 TLS SNI 扩展。在多租户 CDN / 虚拟主机依赖 SNI 选择证书的场景下，服务端可能返回默认或不匹配证书导致 TLS 校验失败。仅在独立 IP / 专用证书场景下使用 HTTPS IP 直连，或将映射目标配置为可解析的备用域名。
 
 ## App 扩展
 
@@ -165,7 +183,7 @@ App 挂起时如果还占着共享目录里的文件锁，会被系统终止（`
 xcodebuild test -scheme HJNetwork-Package -destination 'platform=iOS Simulator,name=iPhone 17 Pro'
 ```
 
-推送到 `master` 或提交 PR 时，GitHub Actions 会运行这些测试（Debug、Release 和 Thread Sanitizer）、示例和 `pod lib lint`，并检查编译警告、每个测试类都运行过，见 [ci.yml](.github/workflows/ci.yml)。
+推送到 `master` 或提交 PR 时，GitHub Actions 会运行这些测试（Debug、Release 和 Thread Sanitizer）、示例和 `pod lib lint`，并检查编译警告、每个测试类都运行过，见 [ci.yml](.github/workflows/ci.yml)。Thread Sanitizer 的运行库偶尔会自己崩溃（`MetaMap::AllocBlock`）。只有确认失败全部由它引起时，CI 才会重跑全部测试，最多两次，见 [check-tsan-crash.sh](.github/check-tsan-crash.sh)。
 
 ## 示例工程
 

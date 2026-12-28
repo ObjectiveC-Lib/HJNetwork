@@ -13,6 +13,7 @@
 #import "HJNetworkUtility.h"
 #endif
 #import "HJNetworkConfigPrivate.h"
+#import "HJDNSCookieIsolation.h"
 #import "HJDownloadFileReservation.h"
 #import <copyfile.h>
 #import <fcntl.h>
@@ -36,6 +37,8 @@ typedef void (^HJDownloadProgressBlock)(HJDownloadSessionTask *task,
 
 #pragma mark - Functions
 
+static BOOL HJIsSpecialFile(NSString *path);
+
 static NSError *HJDownloadError(NSString *reason, NSError *underlying) {
     HJDownloadSessionTaskError code = HJDownloadSessionTaskErrorOther;
     for (NSError *error = underlying; error; error = error.userInfo[NSUnderlyingErrorKey]) {
@@ -49,8 +52,23 @@ static NSError *HJDownloadError(NSString *reason, NSError *underlying) {
     return [NSError errorWithDomain:HJDownloadErrorDomain code:code userInfo:info];
 }
 
+/// The same after the app was updated or restored, when the system has moved its sandbox
 static NSString *HJDefaultCachePath(NSString *targetPath) {
-    return [HJIncompleteFilesFolder() stringByAppendingPathComponent:HJNetworkMD5String(targetPath)];
+    NSString *name = HJPathInSandbox(targetPath, NSHomeDirectory()) ?: targetPath;
+    return [HJIncompleteFilesFolder() stringByAppendingPathComponent:HJNetworkMD5String(name)];
+}
+
+/// Gives a file that an earlier version has left the name it is looked for now. That was made from the whole path.
+static void HJMoveOldCacheFile(NSString *targetPath, NSString *path, HJDownloadFileReservation *reservation) {
+    NSString *oldPath = [HJIncompleteFilesFolder() stringByAppendingPathComponent:HJNetworkMD5String(targetPath)];
+    if ([oldPath isEqualToString:path]) return;
+    @synchronized (HJDownloadFilesLock()) {
+        NSArray *identity = HJFileIdentityAtPath(oldPath);
+        // It can be the cachePath of another download
+        if (!identity || HJIsSpecialFile(oldPath) || [reservation isFileUsedByAnother:HJPathKey(oldPath)] ||
+            [reservation isFileUsedByAnother:identity]) return;
+        renamex_np(oldPath.fileSystemRepresentation, path.fileSystemRepresentation, RENAME_EXCL);
+    }
 }
 
 static unsigned long long HJFileSize(NSString *path) {
@@ -674,6 +692,19 @@ static BOOL HJIsSpecialFile(NSString *path) {
         if (replaced) removexattr(targetPath.fileSystemRepresentation, kHJResumeAttribute, XATTR_NOFOLLOW);
         return replaced;
     }
+    struct stat st;
+    BOOL isDanglingSymlink = !exists && targetPath.length > 0 && lstat(targetPath.fileSystemRepresentation, &st) == 0 && S_ISLNK(st.st_mode);
+    if (isDanglingSymlink && self.shouldOverwrite) {
+        if (rename(path.fileSystemRepresentation, targetPath.fileSystemRepresentation) == 0) {
+            removexattr(targetPath.fileSystemRepresentation, kHJResumeAttribute, XATTR_NOFOLLOW);
+            return YES;
+        }
+        if (errno != EXDEV) {
+            if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+            return NO;
+        }
+        if (![fileManager removeItemAtPath:targetPath error:error]) return NO;
+    }
     // Fails if there is something at targetPath
     BOOL moved = [fileManager moveItemAtPath:path toPath:targetPath error:error];
     if (moved) removexattr(targetPath.fileSystemRepresentation, kHJResumeAttribute, XATTR_NOFOLLOW);
@@ -767,6 +798,7 @@ static BOOL HJIsSpecialFile(NSString *path) {
     downloadTask.signedDomains = self.signedRedirectDomains;
     
     NSString *tempPath = (cachePath ?: HJDefaultCachePath(targetPath)).stringByStandardizingPath;
+    if (!cachePath) HJMoveOldCacheFile(targetPath, tempPath, downloadTask.reservation);
     BOOL isClaimed = NO;
     if (!HJPathsReferToSameFile(tempPath, targetPath)) {
         @synchronized (HJDownloadFilesLock()) {
@@ -794,17 +826,42 @@ static BOOL HJIsSpecialFile(NSString *path) {
         }
     }
     if (shouldResume) [self continueDownload:downloadTask withRequest:mutableRequest];
+    HJDNSCookieInjectForMarkedRequest(mutableRequest, configuration);
     
     // The session can be invalidated on another thread: the task must not end before it is in the table
     @synchronized (_downloadTasks) {
-        downloadTask.task = [self dataTaskWithRequest:mutableRequest
-                                       uploadProgress:nil
-                                     downloadProgress:nil
-                                    completionHandler:^(NSURLResponse *response, id responseObject, NSError *error) {
-            if (completionHandler) completionHandler(response, error || !downloadTask.isFinished ? nil : downloadTask.finishedPath, error);
-        }];
-        downloadTask.number = _createdCount++;
-        [_downloadTasks setObject:downloadTask forKey:downloadTask.task];
+        NSURLSessionDataTask *dataTask = nil;
+        @try {
+            dataTask = [self dataTaskWithRequest:mutableRequest
+                                  uploadProgress:nil
+                                downloadProgress:nil
+                               completionHandler:^(NSURLResponse *response, id responseObject, NSError *error) {
+                if (completionHandler) completionHandler(response, error || !downloadTask.isFinished ? nil : downloadTask.finishedPath, error);
+            }];
+        } @catch (NSException *exception) {
+            // Only an invalidated session is expected here. Anything else, such as an invalid request, is an error of the caller.
+            BOOL isInvalidated = [exception.name isEqualToString:NSGenericException] && [exception.reason containsString:@"invalidated"];
+            if (!isInvalidated) {
+                [downloadTask.reservation releaseFiles];
+                @throw;
+            }
+            dataTask = nil;
+        }
+        if (dataTask) {
+            HJDNSCookieAttachToTask(dataTask, mutableRequest);
+            downloadTask.task = dataTask;
+            downloadTask.number = _createdCount++;
+            [_downloadTasks setObject:downloadTask forKey:dataTask];
+        }
+    }
+    if (!downloadTask.task) {
+        [downloadTask.reservation releaseFiles];
+        if (completionHandler) {
+            NSError *error = HJDownloadError(@"The session has been invalidated", nil);
+            dispatch_async(self.completionQueue ?: dispatch_get_main_queue(), ^{
+                completionHandler(nil, nil, error);
+            });
+        }
     }
     return downloadTask;
 }
@@ -831,14 +888,19 @@ static BOOL HJIsSpecialFile(NSString *path) {
 }
 
 - (void)resolveRequest:(NSMutableURLRequest *)request {
-    NSString *originalURLString = request.URL.absoluteString;
+    NSURL *originalURL = request.URL;
+    NSString *originalURLString = originalURL.absoluteString;
+    if (!self.config.useDNS || !HJNetworkCanUseNode(request.cachePolicy, self.session.configuration)) return;
     HJDNSNode *node = HJNetworkDNSNode(self.config, originalURLString);
-    if (!node) return;
+    NSURL *resolvedURL = HJNetworkURLOfNode(node);
+    if (!resolvedURL) return;
     
-    request.URL = [NSURL URLWithString:HJNetworkURLStringWithNode(node, originalURLString)];
+    request.URL = resolvedURL;
     if (node.host.length > 0 && ![request valueForHTTPHeaderField:@"host"]) {
         [request setValue:node.host forHTTPHeaderField:@"host"];
     }
+    HJNetworkIsolateURLCache(request, originalURL, resolvedURL, node.host);
+    HJDNSCookieMarkRequest(request, originalURL);
 }
 
 #pragma mark - NSObject
@@ -846,6 +908,7 @@ static BOOL HJIsSpecialFile(NSString *path) {
 /// AFURLSessionManager answers NO for these unless their blocks are set, and NSURLSession then skips the methods below.
 - (BOOL)respondsToSelector:(SEL)selector {
     if (selector == @selector(URLSession:dataTask:didReceiveResponse:completionHandler:) ||
+        selector == @selector(URLSession:dataTask:willCacheResponse:completionHandler:) ||
         selector == @selector(URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:)) return YES;
     return [super respondsToSelector:selector];
 }
@@ -856,6 +919,7 @@ static BOOL HJIsSpecialFile(NSString *path) {
           dataTask:(NSURLSessionDataTask *)dataTask
 didReceiveResponse:(NSURLResponse *)response
  completionHandler:(void (^)(NSURLSessionResponseDisposition disposition))completionHandler {
+    HJDNSCookieStoreResponseForTask(dataTask, response, session.configuration);
     HJDownloadSessionTask *downloadTask = [self downloadTaskForTask:dataTask];
     if (!downloadTask) {
         [super URLSession:session dataTask:dataTask didReceiveResponse:response completionHandler:completionHandler];
@@ -917,6 +981,15 @@ didReceiveResponse:(NSURLResponse *)response
     }
 }
 
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+ willCacheResponse:(NSCachedURLResponse *)proposedResponse
+ completionHandler:(void (^)(NSCachedURLResponse *_Nullable))completionHandler {
+    [super URLSession:session dataTask:dataTask willCacheResponse:proposedResponse completionHandler:^(NSCachedURLResponse *response) {
+        completionHandler(HJNetworkCacheResponse(session, dataTask, response));
+    }];
+}
+
 #pragma mark - NSURLSessionTaskDelegate
 
 - (void)URLSession:(NSURLSession *)session
@@ -926,7 +999,9 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
  completionHandler:(void (^)(NSURLRequest *_Nullable))completionHandler {
     HJDownloadSessionTask *downloadTask = [self downloadTaskForTask:task];
     request = HJNetworkRequestForRedirect(request, task, response);
-    [super URLSession:session task:task willPerformHTTPRedirection:response newRequest:request completionHandler:^(NSURLRequest *redirect) {
+    request = HJDNSCookieHandleRedirectForTask(task, response, request, session.configuration);
+    [super URLSession:session task:task willPerformHTTPRedirection:response newRequest:request completionHandler:^(NSURLRequest *appRequest) {
+        NSURLRequest *redirect = HJNetworkRequestOfAppForRedirect(appRequest, request);
         completionHandler(downloadTask && redirect ? [downloadTask requestForRedirect:redirect] : redirect);
     }];
 }

@@ -1206,4 +1206,45 @@ static BOOL HJWait(dispatch_semaphore_t semaphore) {
     }
 }
 
+/// [N-L14] Metadata missing creationDate must return HJRequestCacheErrorInvalidMetadata, and 64-bit version / unsigned stringEncoding must round-trip.
+- (void)testCacheMetadataMissingCreationDateAndCodingTypes {
+    Class metaClass = NSClassFromString(@"HJCacheMetadata");
+    XCTAssertNotNil(metaClass);
+
+    // 1. Missing creationDate must be treated as invalid metadata (not age == 0 valid cache)
+    id missingDateMeta = [metaClass new];
+    [missingDateMeta setValue:@(0LL) forKey:@"version"];
+    [missingDateMeta setValue:[NSBundle.mainBundle.infoDictionary objectForKey:@"CFBundleShortVersionString"] forKey:@"appVersionString"];
+    [missingDateMeta setValue:@(NSUTF8StringEncoding) forKey:@"stringEncoding"];
+    NSData *encodedMissing = [NSKeyedArchiver archivedDataWithRootObject:missingDateMeta requiringSecureCoding:YES error:nil];
+    XCTAssertNotNil(encodedMissing);
+
+    HJSlowReadingCache *storage = [HJSlowReadingCache new];
+    storage.items = [NSMutableDictionary dictionary];
+    HJCachedRequest *request = [self request];
+    request.cacheTime = 60;
+    request.storage = storage;
+    [request saveResponseDataToCacheFile:HJJSON(@"{\"value\":\"ok\"}")];
+    NSString *key = storage.items.allKeys.firstObject;
+    XCTAssertNotNil(key);
+    storage.items[key] = [[HJNetworkCacheItem alloc] initWithData:HJJSON(@"{\"value\":\"ok\"}") metadata:encodedMissing];
+
+    NSError *error = nil;
+    XCTAssertFalse([request loadCacheWithError:&error]);
+    XCTAssertEqualObjects(error.domain, HJRequestCacheErrorDomain);
+    XCTAssertEqual(error.code, HJRequestCacheErrorInvalidMetadata);
+
+    // 2. 64-bit version and unsigned NSStringEncoding round-trip
+    id typedMeta = [metaClass new];
+    long long bigVersion = (1LL << 40) + 7;
+    NSStringEncoding gbEncoding = CFStringConvertEncodingToNSStringEncoding(kCFStringEncodingGB_18030_2000);
+    [typedMeta setValue:@(bigVersion) forKey:@"version"];
+    [typedMeta setValue:[NSDate date] forKey:@"creationDate"];
+    [typedMeta setValue:@(gbEncoding) forKey:@"stringEncoding"];
+    NSData *encodedTyped = [NSKeyedArchiver archivedDataWithRootObject:typedMeta requiringSecureCoding:YES error:nil];
+    id decodedTyped = [NSKeyedUnarchiver unarchivedObjectOfClass:metaClass fromData:encodedTyped error:nil];
+    XCTAssertEqual([[decodedTyped valueForKey:@"version"] longLongValue], bigVersion);
+    XCTAssertEqual([[decodedTyped valueForKey:@"stringEncoding"] unsignedIntegerValue], gbEncoding);
+}
+
 @end

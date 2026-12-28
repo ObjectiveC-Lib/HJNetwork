@@ -63,12 +63,17 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable id<NSCoding>)objectForKey:(NSString *)key;
 - (void)objectForKey:(NSString *)key withBlock:(nullable void(^)(NSString *key, id<NSCoding> _Nullable object))block;
 
-/// 读取附加数据，不限制类型；数据损坏时返回 nil
+/// 读取附加数据，按 NSSecureCoding 解码，只支持下面的类型（包括放在容器里）：
+/// NSDictionary、NSArray、NSSet、NSOrderedSet、NSString、NSAttributedString、NSNumber、NSValue、NSDate、NSData、
+/// NSURL、NSUUID、NSNull、NSError、NSIndexSet、NSLocale。
+/// 含有其他类型或数据损坏时返回 nil，并输出日志。其他 NSSecureCoding 类型用 extendedDataOfClass:forKey:。
 - (nullable id)extendedDataForKey:(NSString *)key;
 /// 读取附加数据，只接受 cls 类型（NSSecureCoding），其他类型返回 nil
 - (nullable id)extendedDataOfClass:(Class)cls forKey:(NSString *)key;
 
-/// extendedData 需要支持 NSSecureCoding；object 和 extendedData 都不能为 nil，否则不写入
+/// extendedData 需要支持 NSSecureCoding；object 和 extendedData 都不能为 nil，否则不写入。
+/// object 里的可变数据、字符串和容器（包括嵌套的）保存为不可变的副本，之后修改原来的对象不影响缓存。
+/// 所以读回的也不可变，例如存入 NSMutableArray，读回的是 NSArray。需要修改时先 mutableCopy，嵌套的容器也要逐层复制。
 - (void)setObject:(nullable id<NSCoding>)object forKey:(NSString *)key withExtendedData:(id)extendedData;
 
 - (void)removeObjectForKey:(NSString *)key;

@@ -53,13 +53,13 @@ NSErrorDomain const HJRequestCacheErrorDomain = @"com.hj.request.caching";
 - (nullable instancetype)initWithCoder:(NSCoder *)aDecoder {
     self = [self init];
     if (!self) return nil;
-    self.version = [[aDecoder decodeObjectOfClass:[NSNumber class] forKey:NSStringFromSelector(@selector(version))] integerValue];
+    self.version = [[aDecoder decodeObjectOfClass:[NSNumber class] forKey:NSStringFromSelector(@selector(version))] longLongValue];
     self.creationDate = [aDecoder decodeObjectOfClass:[NSDate class] forKey:NSStringFromSelector(@selector(creationDate))];
     self.appVersionString = [aDecoder decodeObjectOfClass:[NSString class] forKey:NSStringFromSelector(@selector(appVersionString))];
     self.vary = [aDecoder decodeObjectOfClass:NSString.class forKey:@"vary"];
     self.varyIdentity = [aDecoder decodeObjectOfClass:NSString.class forKey:@"varyIdentity"];
     self.MIMEType = [aDecoder decodeObjectOfClass:NSString.class forKey:@"MIMEType"];
-    self.stringEncoding = [[aDecoder decodeObjectOfClass:[NSNumber class] forKey:NSStringFromSelector(@selector(stringEncoding))] integerValue];
+    self.stringEncoding = [[aDecoder decodeObjectOfClass:[NSNumber class] forKey:NSStringFromSelector(@selector(stringEncoding))] unsignedIntegerValue];
     return self;
 }
 
@@ -94,27 +94,29 @@ NSErrorDomain const HJRequestCacheErrorDomain = @"com.hj.request.caching";
     HJRequestResult *answer = nil;
     
     HJCacheMetadata *metadata = [self metadataFromData:item.metadata];
-    NSTimeInterval age = -[metadata.creationDate timeIntervalSinceNow];
-    if (!metadata) {
+    if (!metadata || !metadata.creationDate) {
         code = HJRequestCacheErrorInvalidMetadata;
         description = @"Invalid metadata. Cache may not exist";
     } else if (metadata.vary.length && ![metadata.varyIdentity isEqual:HJNetworkVaryIdentity(metadata.vary, self.sentHeaders)]) {
         code = HJRequestCacheErrorInvalidCacheData;
         description = @"Request headers do not match Vary";
-    } else if (age < 0 || age > self.cacheTime) {
-        code = HJRequestCacheErrorExpired;
-        description = @"Cache expired";
-    } else if (metadata.version != self.version) {
-        code = HJRequestCacheErrorVersionMismatch;
-        description = @"Cache version mismatch";
-    } else if (![self string:metadata.appVersionString isEqual:[HJNetworkUtils appVersionString]]) {
-        code = HJRequestCacheErrorAppVersionMismatch;
-        description = @"App version mismatch";
     } else {
-        answer = [self answerFromData:item.data metadata:metadata];
-        if (!answer) {
-            code = HJRequestCacheErrorInvalidCacheData;
-            description = @"Invalid cache data";
+        NSTimeInterval age = -[metadata.creationDate timeIntervalSinceNow];
+        if (age < 0 || age > self.cacheTime) {
+            code = HJRequestCacheErrorExpired;
+            description = @"Cache expired";
+        } else if (metadata.version != self.version) {
+            code = HJRequestCacheErrorVersionMismatch;
+            description = @"Cache version mismatch";
+        } else if (![self string:metadata.appVersionString isEqual:[HJNetworkUtils appVersionString]]) {
+            code = HJRequestCacheErrorAppVersionMismatch;
+            description = @"App version mismatch";
+        } else {
+            answer = [self answerFromData:item.data metadata:metadata];
+            if (!answer) {
+                code = HJRequestCacheErrorInvalidCacheData;
+                description = @"Invalid cache data";
+            }
         }
     }
     if (!answer && error) {
@@ -326,28 +328,25 @@ static NSMutableDictionary<NSString *, HJCacheWriteOrder *> *HJCacheWriteOrders(
 }
 @end
 
-@interface HJBaseRequest()
-@property (nonatomic, assign) BOOL bypassCacheRead;
-@end
-
 @implementation HJBaseRequest
 
-- (void)start {
+- (void)lockedWillBeginRun {
     [self clearCacheVariables];
-    self.bypassCacheRead = NO;
-    [super start];
+}
+
+- (void)start {
+    [self startWithBypassCacheRead:NO];
 }
 
 - (void)startWithoutCache {
-    [self clearCacheVariables];
-    self.bypassCacheRead = YES;
-    [super start];
+    [self startWithBypassCacheRead:YES];
 }
 
 - (HJCacheReadBlock)prepareCacheForRequest:(NSURLRequest *)request
                               cacheRequest:(NSURLRequest *)cacheRequest
                                 logicalURL:(NSString *)logicalURL
                              configuration:(NSURLSessionConfiguration *)configuration
+                           bypassCacheRead:(BOOL)bypassCacheRead
                                      write:(HJCacheWriteBlock *)write {
     HJRequestCacheContext *context = [self cacheContextForRequest:request
                                                      cacheRequest:cacheRequest
@@ -373,7 +372,7 @@ static NSMutableDictionary<NSString *, HJCacheWriteOrder *> *HJCacheWriteOrders(
         };
     }
 
-    if (self.bypassCacheRead || self.ignoreCache ||
+    if (bypassCacheRead || self.ignoreCache ||
         HJHasCacheDirective([request valueForHTTPHeaderField:@"Cache-Control"], @"no-cache") ||
         HJHasCacheDirective(HJConfiguredCacheControl(context.configuration), @"no-cache")) return nil;
 
@@ -513,7 +512,7 @@ static NSMutableDictionary<NSString *, HJCacheWriteOrder *> *HJCacheWriteOrders(
             [context.ignoredHeaders containsObject:name]) return NO;
         // The session adds its cookies later, so they are not in the key. Without an account nothing is read while there
         // are any, see hasUnknownAccount:.
-        if ([name isEqualToString:@"cookie"] && context.hasAccount && context.request.HTTPShouldHandleCookies &&
+        if ([name isEqualToString:@"cookie"] && context.hasAccount && HJNetworkRequestHandlesCookies(context.request) &&
             context.configuration.HTTPShouldSetCookies && context.configuration.HTTPCookieStorage) return NO;
     }
     return YES;

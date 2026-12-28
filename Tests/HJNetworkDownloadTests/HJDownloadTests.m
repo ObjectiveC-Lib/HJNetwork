@@ -7,6 +7,8 @@
 #import <HJNetwork/HJDownload.h>
 #import <sys/resource.h>
 #import "HJTestServer.h"
+#import "HJTestURLCache.h"
+#import "../../HJNetwork/Common/Internal/HJDownloadFileReservation.h"  // internal
 #import "HJTestConcurrency.h"
 #import <objc/runtime.h>
 #import <sys/stat.h>
@@ -34,6 +36,20 @@
 
 @interface NSObject (HJDownloadFileReservation)
 - (void)releaseFiles;
+@end
+
+/// Fails to create a task for a reason of its own
+@interface HJThrowingDownloadManager : HJDownloadSessionManager
+@property (nonatomic, copy) NSString *exceptionName;
+@end
+@implementation HJThrowingDownloadManager
+- (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request
+                               uploadProgress:(void (^)(NSProgress *))uploadProgress
+                             downloadProgress:(void (^)(NSProgress *))downloadProgress
+                            completionHandler:(void (^)(NSURLResponse *, id, NSError *))completionHandler {
+    [NSException raise:self.exceptionName format:@"the caller's fault"];
+    return nil;
+}
 @end
 
 @interface HJDownloadTests : XCTestCase
@@ -1769,6 +1785,418 @@ static void HJCallBefore(SEL selector, id task, id argument) {
     XCTAssertEqualObjects(first.requests.lastObject.headers[@"host"], @"a.test");
     XCTAssertEqualObjects(_server.requests.lastObject.headers[@"host"], host);
     XCTAssertEqualObjects([NSData dataWithContentsOfFile:_target], _file);
+}
+
+/// [M4] Invalidated session returning nil task must release file reservation immediately and report an error.
+- (void)testInvalidatedSessionReleasesFileReservation {
+    HJDownloadSessionManager *dead = [HJDownloadSessionManager manager:[HJNetworkConfig config]];
+    [dead invalidateSessionCancelingTasks:YES resetSession:NO];
+
+    XCTestExpectation *failed = [self expectationWithDescription:@"invalidated error"];
+    HJDownloadSessionTask *deadTask = [dead downloadTaskBreakPointsWithRequest:[self request:@"/file.bin"]
+                                                                    targetPath:_target
+                                                                     cachePath:_cache
+                                                                  shouldResume:YES
+                                                             completionHandler:^(NSURLResponse *response, id responseObject, NSError *error) {
+        XCTAssertNotNil(error);
+        XCTAssertNil(responseObject);
+        [failed fulfill];
+    }];
+    XCTAssertNil(deadTask.task);
+    XCTAssertEqual(dead.afDownloadTasks.count, 0U);
+    [self waitForExpectations:@[failed] timeout:10];
+
+    // The cachePath reservation must have been released so a live manager can claim and resume on it.
+    [self interruptAt:1000];
+    XCTAssertTrue([self exists:_cache]);
+    HJDownloadResult *resumed = [self load];
+    XCTAssertNil(resumed.error);
+    XCTAssertEqual(resumed.task.offsetContentLength, 999);
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:_target], _file);
+}
+
+/// [M12] A bad DNS node must not stop the download, nor inject node.host as Host header.
+- (void)testInvalidDNSNodeDoesNotInjectHostHeader {
+    _config.useDNS = YES;
+    for (NSString *address in @[@"http://[", @"", @"127.0.0.1", @"not a url", @"http://bad host/x", @"ftp://127.0.0.1/file.bin", @"http:///file.bin"]) {
+        _config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+            HJDNSNode *node = [HJDNSNode new];
+            node.url = address;
+            node.host = @"spoofed.test";
+            return node;
+        };
+        [NSFileManager.defaultManager removeItemAtPath:_target error:nil];
+        XCTAssertNil([self load].error, @"%@", address);
+        XCTAssertNotEqualObjects(_server.requests.lastObject.headers[@"host"], @"spoofed.test", @"%@", address);
+    }
+}
+
+/// Before: b.test got what the URL cache had for a.test, as both have the same node
+- (void)testURLCacheKeepsDomainsApart {
+    for (NSNumber *cookies in @[@YES, @NO]) {
+        HJNetworkConfig *config = [HJNetworkConfig config];
+        config.sessionConfiguration = HJTestCachingConfiguration();
+        config.useDNS = YES;
+        [_manager invalidateSessionCancelingTasks:YES resetSession:NO];
+        _manager = [HJDownloadSessionManager manager:config];
+        NSArray *problems = HJTestURLCacheProblems(config.sessionConfiguration.URLCache, YES, ^(NSString *baseUrl) {
+            config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+                NSURLComponents *components = [NSURLComponents componentsWithString:url];
+                if (![components.host hasSuffix:@".test"]) return nil;
+                HJDNSNode *node = [HJDNSNode new];
+                node.host = components.host;
+                node.url = [baseUrl stringByAppendingFormat:@"%@%@", components.path, components.query ? [@"?" stringByAppendingString:components.query] : @""];
+                return node;
+            };
+        }, ^NSDictionary *(NSString *url) {
+            NSString *target = [self->_folder stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+            NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+            request.HTTPShouldHandleCookies = cookies.boolValue;
+            NSError *error = [self load:request target:target cache:nil resume:YES setup:nil].error;
+            if (error) return @{ @"error": error.description };
+            return [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:target] options:0 error:nil];
+        });
+        XCTAssertEqualObjects(problems, @[]);
+    }
+}
+
+/// Before: the answers of a node were not stored, so nothing was found
+- (void)testURLCacheOfTheDomain {
+    for (NSNumber *cookies in @[@YES, @NO]) {
+        HJNetworkConfig *config = [HJNetworkConfig config];
+        config.sessionConfiguration = HJTestCachingConfiguration();
+        config.useDNS = YES;
+        [_manager invalidateSessionCancelingTasks:YES resetSession:NO];
+        _manager = [HJDownloadSessionManager manager:config];
+        __block BOOL isRefused = NO;
+        [_manager setDataTaskWillCacheResponseBlock:^NSCachedURLResponse *(NSURLSession *session, NSURLSessionDataTask *task, NSCachedURLResponse *response) {
+            return isRefused ? nil : response;
+        }];
+        HJTestURLCacheLoad load = ^NSDictionary *(NSString *url, NSURLRequestCachePolicy policy, NSDictionary *headers) {
+            NSString *target = [self->_folder stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+            NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+            request.HTTPShouldHandleCookies = cookies.boolValue;
+            request.cachePolicy = policy;
+            request.allHTTPHeaderFields = headers;
+            NSError *error = [self load:request target:target cache:nil resume:YES setup:nil].error;
+            if (error) return @{ @"code": @(error.code) };
+            return [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:target] options:0 error:nil];
+        };
+        void (^useNode)(NSString *) = ^(NSString *baseUrl) {
+            config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+                NSURLComponents *components = [NSURLComponents componentsWithString:url];
+                if (![components.host hasSuffix:@".test"]) return nil;
+                HJDNSNode *node = [HJDNSNode new];
+                node.host = components.port ? [NSString stringWithFormat:@"%@:%@", components.host, components.port] : components.host;
+                node.url = [baseUrl stringByAppendingFormat:@"%@%@", components.path, components.query ? [@"?" stringByAppendingString:components.query] : @""];
+                return node;
+            };
+        };
+        XCTAssertEqualObjects(HJTestURLCacheOfDomainProblems(useNode, load), @[]);
+        
+        isRefused = YES;
+        useNode(_server.baseUrl);
+        NSString *url = @"http://a.test:9/file.bin";
+        NSUInteger count = _server.requests.count;
+        load(url, NSURLRequestUseProtocolCachePolicy, @{});
+        XCTAssertEqual(_server.requests.count, count + 1);
+        XCTAssertEqualObjects(load(url, NSURLRequestReturnCacheDataDontLoad, @{}), @{ @"code": @(NSURLErrorResourceUnavailable) });
+    }
+}
+
+/// Before: b.test got the answer of a.test, as http://a.test@ip/path and http://b.test@ip/path are sent to the same URL
+- (void)testURLCacheOfTheHostInTheURL {
+    for (NSNumber *cookies in @[@YES, @NO]) {
+        HJNetworkConfig *config = [HJNetworkConfig config];
+        config.sessionConfiguration = HJTestCachingConfiguration();
+        config.useDNS = YES;
+        config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+            NSString *host = nil;
+            HJDNSNode *node = [HJDNSNode new];
+            node.url = HJTestNodeOfHostInURL(url, &host);
+            node.host = host;
+            return node;
+        };
+        [_manager invalidateSessionCancelingTasks:YES resetSession:NO];
+        _manager = [HJDownloadSessionManager manager:config];
+        NSArray *problems = HJTestURLCacheOfHostInURLProblems(config.sessionConfiguration.URLCache, nil, ^NSDictionary *(NSString *url, NSURLRequestCachePolicy policy, NSDictionary *headers) {
+            NSString *target = [self->_folder stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+            NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+            request.HTTPShouldHandleCookies = cookies.boolValue;
+            request.cachePolicy = policy;
+            request.allHTTPHeaderFields = headers;
+            NSError *error = [self load:request target:target cache:nil resume:YES setup:nil].error;
+            if (error) return @{ @"code": @(error.code) };
+            return [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:target] options:0 error:nil];
+        });
+        XCTAssertEqualObjects(problems, @[]);
+    }
+}
+
+/// Before: b.test got the file of a.test when the app returned a new request in its block for redirects
+- (void)testNewRequestOfTheAppForARedirectKeepsDomainsApart {
+    HJTestServer *server = [HJTestServer serverWithHandler:^(HJTestServerRequest *request) {
+        HJTestServerResponse *response = [HJTestServerResponse text:request.headers[@"host"] ?: @""];
+        response.headers = @{ @"Content-Type": @"text/plain", @"Cache-Control": @"max-age=600", @"Location": @"/file" };
+        if ([request.path isEqualToString:@"/move"]) response.statusCode = 302;
+        return response;
+    }];
+    HJNetworkConfig *config = [HJNetworkConfig config];
+    config.sessionConfiguration = HJTestCachingConfiguration();
+    config.useDNS = YES;
+    NSString *address = [server.baseUrl stringByAppendingString:@"/move"];
+    config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+        HJDNSNode *node = [HJDNSNode new];
+        node.host = [NSURL URLWithString:url].host;
+        node.url = address;
+        return node;
+    };
+    [_manager invalidateSessionCancelingTasks:YES resetSession:NO];
+    _manager = [HJDownloadSessionManager manager:config];
+    [_manager setTaskWillPerformHTTPRedirectionBlock:^NSURLRequest *(NSURLSession *session, NSURLSessionTask *task, NSURLResponse *response, NSURLRequest *request) {
+        NSMutableURLRequest *new = [NSMutableURLRequest requestWithURL:request.URL];
+        new.allHTTPHeaderFields = request.allHTTPHeaderFields;
+        return new;
+    }];
+    for (NSString *host in @[@"a.test", @"b.test", @"a.test"]) {
+        NSString *target = [_folder stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithFormat:@"http://%@/move", host]]];
+        XCTAssertNil([self load:request target:target cache:nil resume:YES setup:nil].error);
+        XCTAssertEqualObjects([NSString stringWithContentsOfFile:target encoding:NSUTF8StringEncoding error:nil], host);
+        [NSThread sleepForTimeInterval:0.3];
+    }
+    XCTAssertEqual(server.requests.count, 6);
+    [server stop];
+}
+
+/// Nothing may be sent, neither to the node nor to the domain
+- (void)testNoNodeWithoutLoading {
+    for (NSNumber *bySession in @[@NO, @YES]) {
+        HJNetworkConfig *config = [HJNetworkConfig config];
+        config.sessionConfiguration = HJTestCachingConfiguration();
+        if (bySession.boolValue) config.sessionConfiguration.requestCachePolicy = NSURLRequestReturnCacheDataDontLoad;
+        config.useDNS = YES;
+        NSString *address = [_server.baseUrl stringByAppendingString:@"/file.bin"];
+        config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+            HJDNSNode *node = [HJDNSNode new];
+            node.url = address;
+            return node;
+        };
+        [_manager invalidateSessionCancelingTasks:YES resetSession:NO];
+        _manager = [HJDownloadSessionManager manager:config];
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"http://a.test/file.bin"]];
+        if (!bySession.boolValue) request.cachePolicy = NSURLRequestReturnCacheDataDontLoad;
+        XCTAssertNotNil([self load:request target:_target cache:_cache resume:YES setup:nil].error);
+        XCTAssertEqual(_server.requests.count, 0);
+    }
+}
+
+#pragma mark - Another sandbox
+
+- (void)testPathInSandbox {
+    NSString *home = @"/var/mobile/Containers/Data/Application/ONE";
+    NSString *file = HJPathInSandbox([home stringByAppendingString:@"/Library/a.bin"], home);
+    XCTAssertNotNil(file);
+    // Moved by an update, and the other name of the same folder
+    XCTAssertEqualObjects(HJPathInSandbox(@"/var/mobile/Containers/Data/Application/TWO/Library/a.bin", @"/var/mobile/Containers/Data/Application/TWO"), file);
+    XCTAssertEqualObjects(HJPathInSandbox([@"/private" stringByAppendingFormat:@"%@/Library/a.bin", home], home), file);
+    XCTAssertEqualObjects(HJPathInSandbox([home stringByAppendingString:@"/Library/a.bin"], [@"/private" stringByAppendingString:home]), file);
+    XCTAssertNotEqualObjects(HJPathInSandbox([home stringByAppendingString:@"/Library/b.bin"], home), file);
+    // Not in it
+    XCTAssertNil(HJPathInSandbox(@"/var/mobile/Containers/Shared/AppGroup/ONE/a.bin", home));
+    XCTAssertNil(HJPathInSandbox([home stringByAppendingString:@"2/a.bin"], home));
+    XCTAssertNil(HJPathInSandbox([home stringByAppendingString:@"/../TWO/a.bin"], home));
+    XCTAssertNil(HJPathInSandbox(home, home));
+    XCTAssertNil(HJPathInSandbox(@"", home));
+    XCTAssertNil(HJPathInSandbox(@"/a.bin", @"/"));
+}
+
+- (NSString *)incompleteFileNamed:(NSString *)name {
+    return [HJIncompleteFilesFolder() stringByAppendingPathComponent:HJNetworkMD5String(name)];
+}
+
+/// Before: the name was made from the whole path, which changes when the system moves the sandbox
+- (void)testNameOfTheIncompleteFile {
+    XCTAssertTrue([_target hasPrefix:NSHomeDirectory()], @"%@", _target);
+    HJDownloadSessionTask *task = [self taskWithTarget:_target cache:nil];
+    XCTAssertEqualObjects([[task valueForKey:@"tempPath"] lastPathComponent],
+                          [self incompleteFileNamed:HJPathInSandbox(_target, NSHomeDirectory())].lastPathComponent);
+    [task.task cancel];
+    // Somewhere else it stays as it was
+    NSString *outside = [@"/tmp" stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    task = [self taskWithTarget:outside cache:nil];
+    XCTAssertEqualObjects([[task valueForKey:@"tempPath"] lastPathComponent], [self incompleteFileNamed:outside].lastPathComponent);
+    [task.task cancel];
+    XCTAssertTrue([self waitUntilNoDownloads]);
+}
+
+/// The file an earlier version has left is continued under its new name
+- (void)testContinuesTheIncompleteFileOfAnEarlierVersion {
+    [self interruptAt:1000];
+    NSString *old = [self incompleteFileNamed:_target];
+    [NSFileManager.defaultManager createDirectoryAtPath:HJIncompleteFilesFolder() withIntermediateDirectories:YES attributes:nil error:nil];
+    // With its extended attributes
+    XCTAssertTrue([NSFileManager.defaultManager moveItemAtPath:_cache toPath:old error:nil]);
+    HJDownloadResult *result = [self load:[self request:@"/file.bin"] target:_target cache:nil resume:YES setup:nil];
+    XCTAssertNil(result.error);
+    XCTAssertEqual(result.task.offsetContentLength, 999);
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:_target], _file);
+    XCTAssertFalse([self exists:old]);
+}
+
+/// ... but not if another download has it as its cachePath
+- (void)testIncompleteFileOfAnEarlierVersionThatIsInUse {
+    NSString *old = [self incompleteFileNamed:_target];
+    [NSFileManager.defaultManager createDirectoryAtPath:HJIncompleteFilesFolder() withIntermediateDirectories:YES attributes:nil error:nil];
+    HJDownloadSessionTask *other = [self taskWithTarget:[_target stringByAppendingString:@"2"] cache:old];
+    XCTAssertTrue([other prepareForResponse:[self responseOfLength:1000]]);
+    XCTAssertTrue([self exists:old]);
+    HJDownloadSessionTask *task = [self taskWithTarget:_target cache:nil];
+    XCTAssertTrue([self exists:old]);
+    [task.task cancel];
+    [other.task cancel];
+    XCTAssertTrue([self waitUntilNoDownloads]);
+    [NSFileManager.defaultManager removeItemAtPath:old error:nil];
+}
+
+/// [H3] HTTPDNS IP rewrite in HJDownloadSessionManager must isolate cookies by logical domain and disable resume on logical cookies.
+- (void)testHTTPDNSCookieIsolationAndResumeLinkage {
+    NSData *payload = [self dataWithSeed:7 length:1024];
+    NSMutableArray<NSString *> *seenCookies = [NSMutableArray array];
+    HJTestServer *cookieServer = [HJTestServer serverWithHandler:^HJTestServerResponse *(HJTestServerRequest *request) {
+        @synchronized (seenCookies) { [seenCookies addObject:request.headers[@"cookie"] ?: @""]; }
+        HJTestServerResponse *resp = [HJTestServerResponse status:200 body:payload];
+        NSMutableDictionary *headers = [NSMutableDictionary dictionaryWithDictionary:@{ @"ETag": @"\"v1\"" }];
+        if ([request.path isEqualToString:@"/alpha"]) {
+            headers[@"Set-Cookie"] = @"dl=alphaSecret; Path=/";
+        }
+        resp.headers = headers;
+        return resp;
+    }];
+    HJNetworkConfig *cfg = [HJNetworkConfig config];
+    cfg.sessionConfiguration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.useDNS = YES;
+    NSString *base = cookieServer.baseUrl;
+    cfg.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+        NSURL *u = [NSURL URLWithString:url];
+        if (![u.host isEqualToString:@"alpha.test"] && ![u.host isEqualToString:@"beta.test"]) return nil;
+        HJDNSNode *node = [HJDNSNode new];
+        node.url = [url stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"http://%@", u.host] withString:base];
+        node.host = u.host;
+        return node;
+    };
+    HJDownloadSessionManager *mgr = [HJDownloadSessionManager manager:cfg];
+    NSString *t1 = [_folder stringByAppendingPathComponent:@"t1.bin"];
+    NSString *t2 = [_folder stringByAppendingPathComponent:@"t2.bin"];
+    NSString *t3 = [_folder stringByAppendingPathComponent:@"t3.bin"];
+
+    void (^download)(NSString *, NSString *) = ^(NSString *urlStr, NSString *target) {
+        XCTestExpectation *done = [self expectationWithDescription:urlStr];
+        HJDownloadSessionTask *t = [mgr downloadTaskBreakPointsWithRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:urlStr]]
+                                                                targetPath:target cachePath:nil shouldResume:YES
+                                                         completionHandler:^(NSURLResponse *response, id responseObject, NSError *error) {
+            XCTAssertNil(error);
+            [done fulfill];
+        }];
+        [t resume];
+        [self waitForExpectations:@[done] timeout:15];
+    };
+
+    download(@"http://alpha.test/alpha", t1);
+    download(@"http://alpha.test/check", t2);
+    download(@"http://beta.test/check", t3);
+
+    XCTAssertTrue([seenCookies[1] containsString:@"dl=alphaSecret"], @"alpha.test must receive its own cookie");
+    XCTAssertFalse([seenCookies[2] containsString:@"dl=alphaSecret"], @"beta.test must not receive alpha.test cookie");
+    XCTAssertEqual([mgr.session.configuration.HTTPCookieStorage cookiesForURL:[NSURL URLWithString:base]].count, 0U);
+    [mgr invalidateSessionCancelingTasks:YES resetSession:NO];
+    [cookieServer stop];
+}
+
+/// [N-L6] replaceTarget:withFile:error: must overwrite a dangling symlink when shouldOverwrite is YES, and fail when NO.
+- (void)testDownloadOverwritesDanglingSymlinkWhenShouldOverwriteIsYes {
+    NSString *missingTarget = [_folder stringByAppendingPathComponent:@"does-not-exist"];
+    XCTAssertTrue([NSFileManager.defaultManager createSymbolicLinkAtPath:_target withDestinationPath:missingTarget error:nil]);
+
+    HJDownloadResult *overwriteResult = [self load:[self request:@"/file.bin"] target:_target cache:_cache resume:NO setup:^(HJDownloadSessionTask *task) {
+        task.shouldOverwrite = YES;
+    }];
+    XCTAssertNil(overwriteResult.error, @"%@", overwriteResult.error);
+    XCTAssertEqualObjects([NSData dataWithContentsOfFile:_target], _file);
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:_target error:nil];
+    XCTAssertEqualObjects(attrs[NSFileType], NSFileTypeRegular);
+
+    // When shouldOverwrite is NO, dangling symlink must not be overwritten
+    XCTAssertTrue([NSFileManager.defaultManager removeItemAtPath:_target error:nil]);
+    XCTAssertTrue([NSFileManager.defaultManager createSymbolicLinkAtPath:_target withDestinationPath:missingTarget error:nil]);
+    HJDownloadResult *noOverwriteResult = [self load:[self request:@"/file.bin"] target:_target cache:_cache resume:NO setup:^(HJDownloadSessionTask *task) {
+        task.shouldOverwrite = NO;
+    }];
+    XCTAssertNotNil(noOverwriteResult.error);
+}
+
+/// Before: every exception was reported as an invalidated session
+- (void)testExceptionsOfTheCallerAreNotCaught {
+    HJThrowingDownloadManager *manager = [HJThrowingDownloadManager manager:_config];
+    manager.exceptionName = NSInvalidArgumentException;
+    XCTAssertThrowsSpecificNamed([manager downloadTaskBreakPointsWithRequest:[self request:@"/file.bin"] targetPath:_target cachePath:_cache
+                                                                shouldResume:YES completionHandler:nil],
+                                 NSException, NSInvalidArgumentException);
+    XCTAssertEqual(manager.afDownloadTasks.count, 0);
+    [manager invalidateSessionCancelingTasks:YES resetSession:NO];
+    // The files are free again: another download uses this cache file, and leaves it when it is interrupted
+    [self interruptAt:1000];
+    XCTAssertTrue([self exists:_cache]);
+}
+
+/// A Secure cookie must not go over http because the address was https before DNS. The rest is as without DNS.
+- (void)testCookiesFollowTheSchemeThatIsUsedWithDNS {
+    HJTestServer *server = [HJTestServer serverWithHandler:^(HJTestServerRequest *request) {
+        HJTestServerResponse *response = [HJTestServerResponse text:@"file"];
+        if ([request.path isEqualToString:@"/set"]) response.headers = @{ @"Set-Cookie": @"new=1; Path=/, newsafe=1; Path=/; Secure" };
+        return response;
+    }];
+    NSURL *https = [NSURL URLWithString:@"https://alpha.test/"];
+    NSMutableArray<NSSet *> *stored = [NSMutableArray array];
+    for (NSString *base in @[@"https://alpha.test", server.baseUrl]) {
+        HJNetworkConfig *config = [HJNetworkConfig config];
+        config.sessionConfiguration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        config.useDNS = YES;
+        config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+            if (![url hasPrefix:@"https://alpha.test"]) return nil;
+            HJDNSNode *node = [HJDNSNode new];
+            node.url = [url stringByReplacingOccurrencesOfString:@"https://alpha.test" withString:server.baseUrl];
+            node.host = @"alpha.test";
+            return node;
+        };
+        NSURL *own = [NSURL URLWithString:base];
+        NSHTTPCookieStorage *jar = config.sessionConfiguration.HTTPCookieStorage;
+        [jar setCookies:[NSHTTPCookie cookiesWithResponseHeaderFields:@{ @"Set-Cookie": @"safe=1; Path=/; Secure, plain=1; Path=/" } forURL:https]
+                 forURL:https mainDocumentURL:nil];
+        HJDownloadSessionManager *manager = [HJDownloadSessionManager manager:config];
+        for (NSString *path in @[@"/check", @"/set"]) {
+            XCTestExpectation *done = [self expectationWithDescription:path];
+            NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:[base stringByAppendingString:path]]];
+            [[manager downloadTaskBreakPointsWithRequest:request targetPath:[_folder stringByAppendingPathComponent:NSUUID.UUID.UUIDString]
+                                               cachePath:nil shouldResume:YES completionHandler:^(NSURLResponse *response, id object, NSError *error) {
+                XCTAssertNil(error);
+                [done fulfill];
+            }] resume];
+            [self waitForExpectations:@[done] timeout:15];
+        }
+        if (own.host.length && [own.host isEqualToString:@"alpha.test"]) {
+            XCTAssertEqualObjects(server.requests[0].headers[@"cookie"], @"plain=1");
+        }
+        NSMutableSet *names = [NSMutableSet set];
+        for (NSHTTPCookie *cookie in manager.session.configuration.HTTPCookieStorage.cookies) {
+            if ([cookie.domain isEqualToString:own.host] && [cookie.name hasPrefix:@"new"]) [names addObject:cookie.name];
+        }
+        [stored addObject:names];
+        [manager invalidateSessionCancelingTasks:YES resetSession:NO];
+    }
+    XCTAssertEqualObjects(stored[0], stored[1]);
+    XCTAssertTrue([stored[0] containsObject:@"new"]);
+    [server stop];
 }
 
 @end

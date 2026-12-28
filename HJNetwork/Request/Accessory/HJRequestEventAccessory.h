@@ -15,9 +15,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Each block is called once, and released before that. Set them again to use the accessory for another start.
 @interface HJRequestEventAccessory : NSObject <HJRequestAccessory>
 
-@property (nonatomic, copy, nullable) void (^willStartBlock)(id);
-@property (nonatomic, copy, nullable) void (^willStopBlock)(id);
-@property (nonatomic, copy, nullable) void (^didStopBlock)(id);
+@property (atomic, copy, nullable) void (^willStartBlock)(id);
+@property (atomic, copy, nullable) void (^willStopBlock)(id);
+@property (atomic, copy, nullable) void (^didStopBlock)(id);
 
 @end
 

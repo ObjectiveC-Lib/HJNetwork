@@ -120,4 +120,23 @@
     XCTAssertEqual(policy.remainingCount, 0);
 }
 
+/// [M5] NaN / Infinity / huge retryInterval must be sanitized to finite safe bounds.
+- (void)testNonFiniteAndOverflowRetryIntervalsAreClamped {
+    HJRetryPolicy *nanPolicy = [HJRetryPolicy policyWithRetryEnable:YES retryCount:1 retryInterval:NAN];
+    XCTAssertTrue(isfinite(nanPolicy.retryInterval));
+    XCTAssertEqual(nanPolicy.retryInterval, 0);
+
+    HJRetryPolicy *negInfPolicy = [HJRetryPolicy policyWithRetryEnable:YES retryCount:1 retryInterval:-INFINITY];
+    XCTAssertTrue(isfinite(negInfPolicy.retryInterval));
+    XCTAssertEqual(negInfPolicy.retryInterval, 0);
+
+    HJRetryPolicy *infPolicy = [HJRetryPolicy policyWithRetryEnable:YES retryCount:1 retryInterval:INFINITY];
+    XCTAssertTrue(isfinite(infPolicy.retryInterval));
+    XCTAssertLessThanOrEqual(infPolicy.retryInterval, 3600.0 * 24.0 * 365.0);
+
+    HJRetryPolicy *hugePolicy = [HJRetryPolicy policyWithRetryEnable:YES retryCount:1 retryInterval:1e20];
+    XCTAssertTrue(isfinite(hugePolicy.retryInterval));
+    XCTAssertLessThanOrEqual(hugePolicy.retryInterval, 3600.0 * 24.0 * 365.0);
+}
+
 @end

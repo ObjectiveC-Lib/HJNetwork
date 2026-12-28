@@ -145,7 +145,8 @@ typedef NS_ERROR_ENUM(HJDownloadErrorDomain, HJDownloadSessionTaskError) {
  @param targetPath The target path, or an existing directory
  @param cachePath The path of the incomplete file, or nil. Use the same one to continue the download. While another
  download uses the same file, also through another path, this one starts from the beginning with a file of its own
- in the temporary directory, which is deleted if it fails. The same if it is targetPath. Another process, such as an app
+ in the temporary directory, which is deleted if it fails. The same if it is targetPath. With nil, the place of targetPath
+ within the sandbox identifies the file, so it is found after the system has moved the sandbox, for example with an update of the app. Another process, such as an app
  extension, can use the same path too: each writes a file of its own, and only the progress of one of them is kept for later. A download can fail in one case: it wants to continue the
  file, and the other process finishes or removes it before the server has answered.
  @param shouldResume Continues an earlier download of the same URL if the server sent a strong ETag. Without any ETag, a

@@ -19,6 +19,14 @@
     XCTAssertEqualObjects(HJNetworkMD5Data([@"abc" dataUsingEncoding:NSUTF8StringEncoding]), @"900150983cd24fb0d6963f7d28e17f72");
     XCTAssertNil(HJNetworkMD5String(nil));
     XCTAssertNil(HJNetworkMD5Data(nil));
+
+    // [N-L8] Discontiguous NSData (dispatch_data_t) must hash identically to contiguous NSData
+    NSData *part1 = [@"hello " dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *part2 = [@"world!" dataUsingEncoding:NSUTF8StringEncoding];
+    dispatch_data_t d1 = dispatch_data_create(part1.bytes, part1.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    dispatch_data_t d2 = dispatch_data_create(part2.bytes, part2.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    dispatch_data_t concat = dispatch_data_create_concat(d1, d2);
+    XCTAssertEqualObjects(HJNetworkMD5Data((NSData *)concat), HJNetworkMD5String(@"hello world!"));
 }
 
 - (void)testIsIPAddress {

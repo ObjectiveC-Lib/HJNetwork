@@ -22,6 +22,14 @@ NS_ASSUME_NONNULL_BEGIN
  *
  *  A subclass that answers a custom scheme finds a body that is read into memory in self.request.HTTPBody
  *  when its selector is called.
+ *
+ *  A body that is a stream (HTTPBodyStream) is treated according to its Content-Length header:
+ *  - Up to 10 MiB it is read into memory first, so that it can be sent again after a 307 or 308 redirect.
+ *  - Above that it is sent while it is read.
+ *  - Without the header a POST is read into memory too, and fails with NSURLErrorRequestBodyStreamExhausted if it has
+ *    more than 10 MiB. So set Content-Length for a large POST. Other methods are sent while they are read.
+ *  The stream is opened, read and closed on one background thread. Cancelling and the timeout are reported at once, but a
+ *  stream of the app whose -read:maxLength: waits is only closed, and its thread only ends, when that returns.
  */
 @interface HJURLProtocol : NSURLProtocol
 
@@ -39,6 +47,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)setSessionConfiguration:(nullable NSURLSessionConfiguration *)config;
 + (void)setRequestHeaderField:(nullable NSDictionary<NSString *, NSString *> *)field;
 
+/// See +[HJProtocolManager registerCustomScheme:selector:].
 + (void)registerCustomScheme:(NSString *)scheme selector:(SEL)selector;
 + (void)unregisterCustomScheme:(NSString *)scheme;
 
@@ -66,7 +75,7 @@ NS_ASSUME_NONNULL_BEGIN
   didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition disposition, NSURLCredential *_Nullable credential))completionHandler;
 
-/// `protocol` is nil, the URL is replaced before there is an instance.
+/// `protocol` is nil, the URL is replaced before there is an instance. About the URL cache see dnsNodeBlock of HJProtocolManager.
 - (HJDNSNode *_Nullable)HJURLProtocol:(nullable HJURLProtocol *)protocol generateDNSNodeWithOriginalURL:(NSURL *)originalURL;
 - (void)HJURLProtocol:(HJURLProtocol *)protocol
               session:(NSURLSession *)session

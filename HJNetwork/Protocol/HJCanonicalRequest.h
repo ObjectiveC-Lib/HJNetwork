@@ -28,5 +28,8 @@ extern NSMutableURLRequest * HJCanonicalRequestForRequest(NSURLRequest *request)
 extern BOOL HJShouldReadBodyOfRequest(NSURLRequest *request);
 
 /// Reads the stream to its end. Waits as long as the stream does, so not on a thread that others need.
-/// Nil if it can't be read completely, or if shouldStop, which is asked before each read, returned YES.
-extern NSData * HJReadBodyStream(NSInputStream *stream, BOOL (NS_NOESCAPE ^shouldStop)(void));
+/// Opens and closes the stream, nobody else may close it meanwhile. shouldStop is asked before each read, and while a
+/// stream of the system has no data. A stream of the app that waits in -read:maxLength: is closed when that returns.
+/// Nil if it can't be read completely, if it is too large, or if shouldStop returned YES.
+/// @param didRead Called after each read that has delivered data
+extern NSData * HJReadBodyStream(NSInputStream *stream, BOOL (NS_NOESCAPE ^shouldStop)(void), void (NS_NOESCAPE ^didRead)(void));

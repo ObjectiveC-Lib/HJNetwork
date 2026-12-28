@@ -56,6 +56,17 @@ NSArray<NSNumber *> *HJFileIdentityAtPath(NSString *path) {
     return path.length > 0 && lstat(path.fileSystemRepresentation, &info) == 0 ? HJFileIdentity(&info) : nil;
 }
 
+NSString *HJPathInSandbox(NSString *path, NSString *home) {
+    // The system uses both /var and /private/var for the same folder
+    NSString *(^normalized)(NSString *) = ^(NSString *path) {
+        NSString *standardized = path.stringByStandardizingPath;
+        return [standardized hasPrefix:@"/private/var/"] ? [standardized substringFromIndex:@"/private".length] : standardized;
+    };
+    NSString *folder = normalized(home), *file = normalized(path);
+    if (folder.length <= 1 || ![file hasPrefix:[folder stringByAppendingString:@"/"]]) return nil;
+    return [@"sandbox:" stringByAppendingString:[file substringFromIndex:folder.length]];
+}
+
 NSString *HJIncompleteFilesFolder(void) {
     return [NSTemporaryDirectory() stringByAppendingPathComponent:@"HJSessionIncomplete"];
 }
@@ -82,6 +93,10 @@ NSObject *HJDownloadFilesLock(void) {
     self = [super init];
     if (self) _claims = [NSMutableSet set];
     return self;
+}
+
+- (void)dealloc {
+    [self releaseFiles];
 }
 
 - (BOOL)claimFile:(id)file {

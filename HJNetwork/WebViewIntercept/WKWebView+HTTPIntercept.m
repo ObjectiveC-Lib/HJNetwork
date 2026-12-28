@@ -4,12 +4,14 @@
 //
 
 #import "WKWebView+HTTPIntercept.h"
+#import <pthread/pthread.h>
 #if __has_include(<HJNetwork/HJNetworkLog.h>)
 #import <HJNetwork/HJNetworkLog.h>
 #else
 #import "HJNetworkLog.h"
 #endif
 
+static pthread_mutex_t _interceptLock = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableSet<NSString *> *_interceptedSchemes;
 
 /// Calls the private class method `name` of WebKit. NO if it doesn't exist.
@@ -31,21 +33,34 @@ static BOOL HJCallBrowsingContext(NSString *name, NSString *scheme) {
         HJLog(nil, @"%@ is not intercepted, only http and https can be. Use HJNetwork/WebView for other schemes", scheme);
         return NO;
     }
-    if (!HJCallBrowsingContext(@"registerSchemeForCustomProtocol:", name)) {
-        HJLog(nil, @"%@ is not intercepted, this system does not support it", name);
-        return NO;
+    pthread_mutex_lock(&_interceptLock);
+    if ([_interceptedSchemes containsObject:name]) {
+        pthread_mutex_unlock(&_interceptLock);
+        return YES;
     }
-    if (!_interceptedSchemes) _interceptedSchemes = [NSMutableSet set];
-    [_interceptedSchemes addObject:name];
-    return YES;
+    BOOL ok = HJCallBrowsingContext(@"registerSchemeForCustomProtocol:", name);
+    if (ok) {
+        if (!_interceptedSchemes) _interceptedSchemes = [NSMutableSet set];
+        [_interceptedSchemes addObject:name];
+    }
+    pthread_mutex_unlock(&_interceptLock);
+    if (!ok) {
+        HJLog(nil, @"%@ is not intercepted, this system does not support it", name);
+    }
+    return ok;
 }
 
 + (void)unregisterHTTPInterceptForScheme:(NSString *)scheme {
     NSString *name = scheme.lowercaseString;
-    if (![_interceptedSchemes containsObject:name]) return;
-    
+    if (!name) return;
+    pthread_mutex_lock(&_interceptLock);
+    if (![_interceptedSchemes containsObject:name]) {
+        pthread_mutex_unlock(&_interceptLock);
+        return;
+    }
     HJCallBrowsingContext(@"unregisterSchemeForCustomProtocol:", name);
     [_interceptedSchemes removeObject:name];
+    pthread_mutex_unlock(&_interceptLock);
 }
 
 @end

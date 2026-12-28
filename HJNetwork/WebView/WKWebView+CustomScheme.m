@@ -48,6 +48,21 @@
     [task cancel];
 }
 
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    NSString *originalScheme = task.originalRequest.URL.scheme.lowercaseString;
+    NSString *targetScheme = request.URL.scheme.lowercaseString;
+    // Refuse cross-scheme redirects (especially to http/https) to prevent custom-scheme origin bypass.
+    if (originalScheme.length == 0 || ![originalScheme isEqualToString:targetScheme]) {
+        completionHandler(nil);
+        return;
+    }
+    completionHandler(request);
+}
+
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveResponse:(NSURLResponse *)response
  completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
     [_schemeTasks[@(dataTask.taskIdentifier)] didReceiveResponse:response];

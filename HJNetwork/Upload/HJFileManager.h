@@ -51,8 +51,10 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSArray *)listFilesInCachesDirectoryByDeep:(BOOL)deep;
 // 遍历tmp目录
 + (nullable NSArray *)listFilesInTmpDirectoryByDeep:(BOOL)deep;
-//遍历指定文件夹目录
-+ (nullable NSArray *)listFilesInCoustomDirectoryByDeep:(NSString*)path deepBool:(BOOL)deep;
+/// 遍历指定文件夹目录。与 `listFilesInDirectoryAtPath:deep:` 的区别：目录不存在时返回空数组 `@[]` 而非 `nil`；目录存在但不可读时返回 `nil`。
++ (nullable NSArray *)listFilesInCustomDirectoryAtPath:(NSString *)path deep:(BOOL)deep;
+// 遍历指定文件夹目录
++ (nullable NSArray *)listFilesInCoustomDirectoryByDeep:(NSString*)path deepBool:(BOOL)deep __deprecated_msg("Use +listFilesInCustomDirectoryAtPath:deep: instead.");
 
 #pragma mark - 获取文件属性
 
@@ -173,7 +175,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSNumber *)sizeOfFileAtPath:(NSString *)path;
 // 获取文件大小(错误信息error)
 + (nullable NSNumber *)sizeOfFileAtPath:(NSString *)path error:(NSError **)error;
-// 获取文件夹大小
+// 获取文件夹大小：所有子目录里的文件大小之和，不含文件夹本身和符号链接
+// 文件夹或其中任何一个子目录不可读时返回 nil，不会返回只算了一部分的大小
 + (nullable NSNumber *)sizeOfDirectoryAtPath:(NSString *)path;
 // 获取文件夹大小(错误信息error)
 + (nullable NSNumber *)sizeOfDirectoryAtPath:(NSString *)path error:(NSError **)error;
@@ -186,7 +189,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSString *)sizeFormattedOfFileAtPath:(NSString *)path;
 // 获取文件大小，返回格式化后的数值(错误信息error)
 + (nullable NSString *)sizeFormattedOfFileAtPath:(NSString *)path error:(NSError **)error;
-// 获取文件夹大小，返回格式化后的数值
+// 获取文件夹大小，返回格式化后的数值，有子目录不可读时返回 nil
 + (nullable NSString *)sizeFormattedOfDirectoryAtPath:(NSString *)path;
 // 获取文件夹大小，返回格式化后的数值(错误信息error)
 + (nullable NSString *)sizeFormattedOfDirectoryAtPath:(NSString *)path error:(NSError **)error;

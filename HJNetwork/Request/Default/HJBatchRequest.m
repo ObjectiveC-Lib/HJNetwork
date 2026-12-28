@@ -10,8 +10,9 @@
 #import "HJNetworkPrivate.h"
 #import "HJRequestGroupRun.h"
 #import "HJBaseRequest.h"
+#import <os/lock.h>
 
-@interface HJBatchRequest()
+@interface HJBatchRequest() <HJRequestAccessoryHost>
 @property (nonatomic, strong, readwrite) HJBaseRequest *failedRequest;
 @property (nonatomic, strong, readwrite) NSArray<HJBaseRequest *> *failedRequestArray;
 @property (nonatomic, strong, readwrite) NSError *error;
@@ -20,7 +21,17 @@
 @end
 
 
-@implementation HJBatchRequest
+@implementation HJBatchRequest {
+    os_unfair_lock _runLock;
+    os_unfair_lock _accessoriesLock;
+    NSUInteger _runCount;
+    /// `run` while a start method with arguments has not begun it yet, guarded by _runLock
+    HJRequestGroupRun *_preparedRun;
+    /// What belongs to _preparedRun is set
+    BOOL _isPrepared;
+}
+
+@synthesize requestAccessories = _requestAccessories;
 
 - (instancetype)initWithRequestArray:(NSArray<HJBaseRequest *> *)requestArray {
     self = [super init];
@@ -37,18 +48,77 @@
     return self;
 }
 
-- (void)start {
-    HJRequestGroupRun *last = self.run;
-    if (last && !last.isStopped) {
+/// The run of a start method with arguments, or a new one. nil if the batch is running.
+- (nullable HJRequestGroupRun *)takeRun {
+    // Released after the lock: an error can be an object of the app, whose dealloc can use the batch
+    NS_VALID_UNTIL_END_OF_SCOPE HJRequestGroupRun *last = nil;
+    NS_VALID_UNTIL_END_OF_SCOPE NSError *oldError = nil;
+    NS_VALID_UNTIL_END_OF_SCOPE HJBaseRequest *oldFailedRequest = nil;
+    NS_VALID_UNTIL_END_OF_SCOPE NSArray<HJBaseRequest *> *oldFailedRequests = nil;
+    HJRequestGroupRun *run = nil;
+    os_unfair_lock_lock(&_runLock);
+    last = self.run;
+    if (last && last == _preparedRun && _isPrepared) {
+        run = last;
+    } else if (!last || last.isStopped) {
+        run = [HJRequestGroupRun new];
+        self.run = run;
+    }
+    if (run) {
+        _preparedRun = nil;
+        _runCount++;
+        oldError = _error;
+        oldFailedRequest = _failedRequest;
+        oldFailedRequests = _failedRequestArray;
+        _error = nil;
+        _failedRequest = nil;
+        _failedRequestArray = @[];
+    }
+    os_unfair_lock_unlock(&_runLock);
+    return run;
+}
+
+/// Calls `start`, which a subclass can override, once the block has set what belongs to the run. Another start meanwhile
+/// changes nothing: nobody can set anything for a batch that is running.
+- (void)startAfterPreparing:(NS_NOESCAPE dispatch_block_t)prepare {
+    HJRequestGroupRun *run = [HJRequestGroupRun new];
+    NS_VALID_UNTIL_END_OF_SCOPE HJRequestGroupRun *last = nil;
+    os_unfair_lock_lock(&_runLock);
+    last = self.run;
+    BOOL isFree = !last || last.isStopped;
+    if (isFree) {
+        self.run = run;
+        _preparedRun = run;
+        _isPrepared = NO;
+    }
+    os_unfair_lock_unlock(&_runLock);
+    if (!isFree) {
         HJLog(nil, @"Error! Batch request has already started.");
         return;
     }
-    HJRequestGroupRun *run = [HJRequestGroupRun new];
-    self.run = run;
-    self.error = nil;
-    self.failedRequest = nil;
-    self.failedRequestArray = @[];
-    HJNotifyAccessories(self.requestAccessories, @selector(requestWillStart:), self);
+    
+    prepare();
+    os_unfair_lock_lock(&_runLock);
+    _isPrepared = YES;
+    os_unfair_lock_unlock(&_runLock);
+    [self start];
+    
+    // A subclass can decide not to start, or to do it later
+    os_unfair_lock_lock(&_runLock);
+    if (_preparedRun == run) {
+        _preparedRun = nil;
+        self.run = last;  // nil, or one that was stopped and still has to be reported
+    }
+    os_unfair_lock_unlock(&_runLock);
+}
+
+- (void)start {
+    HJRequestGroupRun *run = [self takeRun];
+    if (!run) {
+        HJLog(nil, @"Error! Batch request has already started.");
+        return;
+    }
+    HJNotifyAccessories([self accessoriesSnapshot], @selector(requestWillStart:), self);
     
     // The same request can be in the array twice
     NSMutableOrderedSet<HJBaseRequest *> *waiting = [NSMutableOrderedSet orderedSetWithArray:_requestArray];
@@ -81,7 +151,11 @@
 }
 
 - (void)stop {
+    os_unfair_lock_lock(&_runLock);
     HJRequestGroupRun *run = self.run;
+    BOOL isPreparing = run && run == _preparedRun;
+    os_unfair_lock_unlock(&_runLock);
+    if (isPreparing) return;  // as if it was called just before the start
     if (!run) {
         self.loadMore = NO;
         [self clearCompletionBlock];
@@ -92,11 +166,11 @@
     // Accessories of the batch and of the requests can start the batch again: the new run goes on
     NSMutableArray<dispatch_block_t> *stops = [NSMutableArray array];
     for (HJBaseRequest *req in _requestArray) [stops addObject:[req blockToStopCurrentRun]];
-    HJNotifyAccessories(self.requestAccessories, @selector(requestWillStop:), self);
+    HJNotifyAccessories([self accessoriesSnapshot], @selector(requestWillStop:), self);
     if (self.run == run) self.loadMore = NO;
     // They end as cancelled, and with the last one the batch
     for (dispatch_block_t stop in stops) stop();
-    HJNotifyAccessories(self.requestAccessories, @selector(requestDidStop:), self);
+    HJNotifyAccessories([self accessoriesSnapshot], @selector(requestDidStop:), self);
 }
 
 - (void)startWithCompletionBlockWithSuccess:(void (^)(HJBatchRequest *batchRequest))success
@@ -109,9 +183,10 @@
 - (void)startWithCompletionBlockWithSuccess:(void (^)(HJBatchRequest *batchRequest))success
                                     failure:(void (^)(HJBatchRequest *batchRequest))failure
                                    loadMore:(BOOL)loadMore {
-    self.loadMore = loadMore;
-    [self setCompletionBlockWithSuccess:success failure:failure];
-    [self start];
+    [self startAfterPreparing:^{
+        self.loadMore = loadMore;
+        [self setCompletionBlockWithSuccess:success failure:failure];
+    }];
 }
 
 - (void)setCompletionBlockWithSuccess:(void (^)(HJBatchRequest *batchRequest))success
@@ -127,10 +202,12 @@
 }
 
 - (BOOL)isDataFromCache {
+    if (_requestArray.count == 0) return NO;
     BOOL result = YES;
     for (HJBaseRequest *request in _requestArray) {
         if (!request.isDataFromCache) {
             result = NO;
+            break;
         }
     }
     return result;
@@ -150,10 +227,16 @@
 }
 
 - (void)finishRun:(HJRequestGroupRun *)run {
-    if (self.run != run || ![run end]) return;
-    
+    os_unfair_lock_lock(&_runLock);
+    if (self.run != run || ![run end]) {
+        os_unfair_lock_unlock(&_runLock);
+        return;
+    }
     // The batch has ended before the callbacks: they can start it again
     self.run = nil;
+    NSUInteger count = _runCount;
+    os_unfair_lock_unlock(&_runLock);
+
     BOOL stopped = run.isStopped;
     BOOL succeed = !stopped && !self.failedRequest;
     self.error = stopped ? HJCancelledError() : self.failedRequest.error;
@@ -171,48 +254,105 @@
         if (result) [results setObject:result forKey:request];
     }
 
-    if (!stopped) HJNotifyAccessories(self.requestAccessories, @selector(requestWillStop:), self);
+    if (!stopped) HJNotifyAccessories([self accessoriesSnapshot], @selector(requestWillStop:), self);
 
-    // A new run has cleared them. Its own results only come later, on the main queue.
-    BOOL startedAgain = self.run != nil;
-    if (startedAgain) {
+    // Re-check before each callback: either requestWillStop: or delegate may have started a new run.
+    void (^report)(dispatch_block_t) = ^(dispatch_block_t block) {
+        os_unfair_lock_lock(&self->_runLock);
+        BOOL restarted = self->_runCount != count;
+        os_unfair_lock_unlock(&self->_runLock);
+        if (!restarted) {
+            block();
+            return;
+        }
+        NSError *savedError = self.error;
+        HJBaseRequest *savedFailed = self.failedRequest;
+        NSArray<HJBaseRequest *> *savedFailedArray = self.failedRequestArray;
         self.error = error;
         self.failedRequest = failedRequest;
         self.failedRequestArray = failedRequests;
-    }
-    dispatch_block_t report = ^{
+        dispatch_block_t wrapped = block;
+        for (HJBaseRequest *request in results) {
+            HJRequestResult *result = [results objectForKey:request];
+            dispatch_block_t inner = wrapped;
+            wrapped = ^{ [request performWithResult:result block:inner]; };
+        }
+        wrapped();
+        if (self.error == error) self.error = savedError;
+        if (self.failedRequest == failedRequest) self.failedRequest = savedFailed;
+        if (self.failedRequestArray == failedRequests) self.failedRequestArray = savedFailedArray;
+    };
+
+    report(^{
         if (succeed) {
             if ([delegate respondsToSelector:@selector(batchRequestFinished:)]) [delegate batchRequestFinished:self];
         } else {
             if ([delegate respondsToSelector:@selector(batchRequestFailed:)]) [delegate batchRequestFailed:self];
         }
-        if (completion) completion(self);
-    };
-    if (startedAgain) {
-        // The requests show the answers of this run meanwhile
-        for (HJBaseRequest *request in results) {
-            HJRequestResult *result = [results objectForKey:request];
-            dispatch_block_t inner = report;
-            report = ^{ [request performWithResult:result block:inner]; };
-        }
-    }
-    report();
-    if (startedAgain) {
-        self.error = nil;
-        self.failedRequest = nil;
-        self.failedRequestArray = @[];
-    }
+    });
+    if (completion) report(^{ completion(self); });
     
-    if (!stopped) HJNotifyAccessories(self.requestAccessories, @selector(requestDidStop:), self);
+    if (!stopped) HJNotifyAccessories([self accessoriesSnapshot], @selector(requestDidStop:), self);
 }
 
-#pragma mark - Request Accessoies
+#pragma mark - Request Accessories
+
+- (NSMutableArray<id<HJRequestAccessory>> *)requestAccessories {
+    os_unfair_lock_lock(&_accessoriesLock);
+    NSMutableArray<id<HJRequestAccessory>> *copy = [_requestAccessories mutableCopy];
+    os_unfair_lock_unlock(&_accessoriesLock);
+    return copy;
+}
+
+- (void)setRequestAccessories:(NSMutableArray<id<HJRequestAccessory>> *)requestAccessories {
+    NSMutableArray<id<HJRequestAccessory>> *copy = requestAccessories ? [requestAccessories mutableCopy] : nil;
+    // Released after the lock, here and below: the dealloc of an accessory is code of the app and can use the request
+    NS_VALID_UNTIL_END_OF_SCOPE NSMutableArray<id<HJRequestAccessory>> *old = nil;
+    os_unfair_lock_lock(&_accessoriesLock);
+    old = _requestAccessories;
+    _requestAccessories = copy;
+    os_unfair_lock_unlock(&_accessoriesLock);
+}
 
 - (void)addAccessory:(id<HJRequestAccessory>)accessory {
-    if (!self.requestAccessories) {
-        self.requestAccessories = [NSMutableArray array];
+    if (!accessory) return;
+    os_unfair_lock_lock(&_accessoriesLock);
+    if (!_requestAccessories) _requestAccessories = [NSMutableArray array];
+    [_requestAccessories addObject:accessory];
+    os_unfair_lock_unlock(&_accessoriesLock);
+}
+
+- (NSArray<id<HJRequestAccessory>> *)accessoriesSnapshot {
+    os_unfair_lock_lock(&_accessoriesLock);
+    NSArray<id<HJRequestAccessory>> *snapshot = [_requestAccessories copy];
+    os_unfair_lock_unlock(&_accessoriesLock);
+    return snapshot;
+}
+
+- (void)removeAccessory:(id<HJRequestAccessory>)accessory {
+    if (!accessory) return;
+    NS_VALID_UNTIL_END_OF_SCOPE id<HJRequestAccessory> removed = accessory;
+    os_unfair_lock_lock(&_accessoriesLock);
+    [_requestAccessories removeObjectIdenticalTo:removed];
+    os_unfair_lock_unlock(&_accessoriesLock);
+}
+
+- (void)replaceSingleRunAccessory:(id<HJRequestAccessory>)accessory ofClass:(Class)cls {
+    if (!accessory) return;
+    NS_VALID_UNTIL_END_OF_SCOPE NSArray<id<HJRequestAccessory>> *old = nil;
+    os_unfair_lock_lock(&_accessoriesLock);
+    old = [_requestAccessories copy];
+    if (!_requestAccessories) {
+        _requestAccessories = [NSMutableArray array];
+    } else if (cls) {
+        for (NSInteger i = (NSInteger)_requestAccessories.count - 1; i >= 0; i--) {
+            if ([_requestAccessories[(NSUInteger)i] isKindOfClass:cls]) {
+                [_requestAccessories removeObjectAtIndex:(NSUInteger)i];
+            }
+        }
     }
-    [self.requestAccessories addObject:accessory];
+    [_requestAccessories addObject:accessory];
+    os_unfair_lock_unlock(&_accessoriesLock);
 }
 
 @end

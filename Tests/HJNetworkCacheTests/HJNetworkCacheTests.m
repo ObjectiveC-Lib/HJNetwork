@@ -29,6 +29,20 @@
 - (void)encodeWithCoder:(NSCoder *)coder { dispatch_semaphore_wait(self.gate, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)); }
 @end
 
+@interface HJInsecureExtendedObject : NSObject <NSCoding>
+@property (nonatomic, copy) NSString *value;
+@end
+@implementation HJInsecureExtendedObject
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    self = [super init];
+    if (self) _value = [coder decodeObjectForKey:@"value"];
+    return self;
+}
+- (void)encodeWithCoder:(NSCoder *)coder {
+    [coder encodeObject:self.value forKey:@"value"];
+}
+@end
+
 @interface HJNetworkCacheTests : XCTestCase
 @end
 
@@ -186,6 +200,34 @@ static NSData *HJData(NSString *text) {
     XCTAssertEqualObjects([_cache extendedDataOfClass:NSNumber.class forKey:@"key"], @5);
     XCTAssertNil([_cache extendedDataOfClass:NSDate.class forKey:@"key"]);
     XCTAssertNil([_cache extendedDataOfClass:NSNumber.class forKey:@"missing"]);
+}
+
+/// [M9] extendedDataForKey: must require NSSecureCoding and reject non-NSSecureCoding payloads.
+- (void)testExtendedDataForKeyRequiresSecureCoding {
+    HJInsecureExtendedObject *insecure = [HJInsecureExtendedObject new];
+    insecure.value = @"secret";
+    NSData *archived = [NSKeyedArchiver archivedDataWithRootObject:insecure requiringSecureCoding:NO error:nil];
+    XCTAssertNotNil(archived);
+    NSData *value = HJData(@"value");
+    [HJDiskCache setExtendedData:archived toObject:value];
+    [_cache.diskCache setObject:value forKey:@"insecureKey"];
+    XCTAssertNil([_cache extendedDataForKey:@"insecureKey"]);
+}
+
+/// [M9] Mutable strings and nested mutable collections must be immutably copied on setObject:.
+- (void)testMutableCollectionsAreCopiedBeforeAsyncWrite {
+    NSMutableString *text = [@"before" mutableCopy];
+    NSMutableArray *inner = [@[@"a"] mutableCopy];
+    NSMutableDictionary *dict = [@{ @"text": text, @"list": inner } mutableCopy];
+    [_cache setObject:dict forKey:@"nested" withExtendedData:@1];
+    [text appendString:@"-mutated"];
+    [inner addObject:@"b"];
+    dict[@"extra"] = @"c";
+    NSDictionary *expected = @{ @"text": @"before", @"list": @[@"a"] };
+    XCTAssertEqualObjects([_cache objectForKey:@"nested"], expected);
+    [self waitForDisk];
+    [_cache.memoryCache removeAllObjects];
+    XCTAssertEqualObjects([_cache objectForKey:@"nested"], expected);
 }
 
 #pragma mark - HJNetworkCacheStorage
@@ -497,7 +539,7 @@ static NSData *HJData(NSString *text) {
 /// Every thread sees its own last change, also when the memory is emptied all the time
 - (void)testEachThreadSeesItsOwnChanges {
     HJNetworkCache *cache = _cache;
-    dispatch_apply(8, dispatch_get_global_queue(0, 0), ^(size_t thread) {
+    HJTestConcurrently(8, ^(size_t thread) {
         NSString *key = @(thread).stringValue;
         for (int i = 0; i < 200; i++) @autoreleasepool {
             NSData *value = HJData([NSString stringWithFormat:@"%zu-%d", thread, i]);
@@ -656,6 +698,45 @@ static NSData *HJData(NSString *text) {
         XCTAssertEqualObjects([cache objectForKey:key], value, @"memory and disk differ");
         XCTAssertEqualObjects([cache extendedDataForKey:key], extended);
     }
+}
+
+/// The classes that the header lists
+- (void)testExtendedDataOfAllListedClasses {
+    NSMutableAttributedString *styled = [[NSMutableAttributedString alloc] initWithString:@"styled"];
+    NSMutableParagraphStyle *paragraph = [NSMutableParagraphStyle new];
+    paragraph.lineSpacing = 3;
+    [styled addAttributes:@{ NSFontAttributeName: [UIFont boldSystemFontOfSize:17], NSForegroundColorAttributeName: UIColor.redColor,
+                             NSParagraphStyleAttributeName: paragraph, NSLinkAttributeName: [NSURL URLWithString:@"https://a.test"] }
+                    range:NSMakeRange(0, 3)];
+    NSArray *values = @[
+        @{ @"a": @1 }, @[@"a"], [NSSet setWithObject:@"a"], [NSOrderedSet orderedSetWithObject:@"a"], @"text", @1.5,
+        [NSDate dateWithTimeIntervalSince1970:5], HJData(@"data"), [NSURL URLWithString:@"https://a.test"], NSUUID.UUID, NSNull.null,
+        [NSError errorWithDomain:@"app" code:1 userInfo:@{ NSLocalizedDescriptionKey: @"text" }],
+        [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(3, 4)], [NSValue valueWithRange:NSMakeRange(1, 2)],
+        [NSValue valueWithCGRect:CGRectMake(1, 2, 3, 4)], [NSLocale localeWithLocaleIdentifier:@"de_AT"],
+        [[NSAttributedString alloc] initWithString:@"plain"], styled];
+    for (id value in values) {
+        [_cache setObject:HJData(@"value") forKey:@"key" withExtendedData:value];
+        XCTAssertEqualObjects([_cache extendedDataForKey:@"key"], value, @"%@", [value class]);
+        NSDictionary *nested = @{ @"list": @[value] };
+        [_cache setObject:HJData(@"value") forKey:@"key" withExtendedData:nested];
+        XCTAssertEqualObjects([_cache extendedDataForKey:@"key"], nested, @"%@", [value class]);
+    }
+}
+
+- (void)testUnreadableExtendedDataIsLogged {
+    NSMutableArray<NSString *> *messages = [NSMutableArray array];
+    BOOL enabled = HJNetworkLog.enabled;
+    HJNetworkLog.enabled = YES;
+    HJNetworkLog.handler = ^(NSString *message) { @synchronized (messages) { [messages addObject:message]; } };
+    // Can be archived, but is not one of the listed classes
+    [_cache setObject:HJData(@"value") forKey:@"unlisted" withExtendedData:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://a.test"]]];
+    XCTAssertNil([_cache extendedDataForKey:@"unlisted"]);
+    XCTAssertNil([_cache extendedDataForKey:@"missing"]);
+    HJNetworkLog.handler = nil;
+    HJNetworkLog.enabled = enabled;
+    XCTAssertEqual(messages.count, 1);
+    XCTAssertTrue([messages.firstObject containsString:@"unlisted"], @"%@", messages);
 }
 
 @end

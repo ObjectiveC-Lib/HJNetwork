@@ -45,9 +45,12 @@ HJDNSNormalizedMap *HJDNSNormalizeMap(NSDictionary *dict) {
         }
         
         NSMutableOrderedSet<NSString *> *list = [NSMutableOrderedSet orderedSet];
+        NSCharacterSet *disallowed = [NSCharacterSet characterSetWithCharactersInString:@"?#"];
         for (NSString *value in [values copy]) {
-            if (![value isKindOfClass:[NSString class]] || ![HJDNSServer serverWithURL:value]) {
-                HJLog(nil, @"DNS: the address %@ of %@ is ignored, it has to be scheme://host[:port]", value, key);
+            HJDNSServer *valueServer = [value isKindOfClass:[NSString class]] ? [HJDNSServer serverWithURL:value] : nil;
+            BOOL hasQueryOrFragment = [valueServer.rest rangeOfCharacterFromSet:disallowed].location != NSNotFound;
+            if (!valueServer || hasQueryOrFragment) {
+                HJLog(nil, @"DNS: the address %@ of %@ is ignored, it has to be scheme://host[:port][/path]", value, key);
                 continue;
             }
             // The path of the request is appended, it starts with a slash
@@ -165,20 +168,40 @@ static NSTimeInterval HJDNSNow(void) {
 #pragma mark - Marking
 
 - (void)setNegativeDNSValue:(NSString *)value key:(NSString *)key {
-    [self markValue:value key:key isNegative:YES];
+    if (key.length == 0) return;
+    [self markValue:value keys:@[key] isNegative:YES];
 }
 
 - (void)setPositiveDNSValue:(NSString *)value key:(NSString *)key {
-    [self markValue:value key:key isNegative:NO];
+    if (key.length == 0) return;
+    [self markValue:value keys:@[key] isNegative:NO];
 }
 
-- (void)markValue:(NSString *)value key:(NSString *)key isNegative:(BOOL)isNegative {
-    if (value.length == 0 || key.length == 0) return;
+- (void)setNegativeDNSValue:(NSString *)value keys:(NSArray<NSString *> *)keys {
+    [self markValue:value keys:keys isNegative:YES];
+}
+
+- (void)setPositiveDNSValue:(NSString *)value keys:(NSArray<NSString *> *)keys {
+    [self markValue:value keys:keys isNegative:NO];
+}
+
+- (void)markValue:(NSString *)value keys:(NSArray<NSString *> *)inputKeys isNegative:(BOOL)isNegative {
+    if (value.length == 0 || inputKeys.count == 0) return;
     
     Lock();
-    NSArray<NSString *> *keys = [value isEqualToString:key] ? _addresses.allKeys : [self keysReachableFrom:key];
-    for (NSString *key in keys) {
-        NSMutableArray<HJDNSAddress *> *list = _addresses[key];
+    NSMutableOrderedSet<NSString *> *reachable = [NSMutableOrderedSet orderedSet];
+    BOOL markAll = NO;
+    for (NSString *key in inputKeys) {
+        if (key.length == 0) continue;
+        if ([value isEqualToString:key]) {
+            markAll = YES;
+            break;
+        }
+        [self collectKeysReachableFrom:key into:reachable];
+    }
+    NSArray<NSString *> *keys = markAll ? _addresses.allKeys : reachable.array;
+    for (NSString *mapKey in keys) {
+        NSMutableArray<HJDNSAddress *> *list = _addresses[mapKey];
         if (!list) continue;
         NSUInteger index = [list indexOfObjectPassingTest:^BOOL(HJDNSAddress *address, NSUInteger idx, BOOL *stop) {
             return [address->_server isEqualToString:value];
@@ -195,14 +218,15 @@ static NSTimeInterval HJDNSNow(void) {
 }
 
 /// Call with the lock held
-- (NSArray<NSString *> *)keysReachableFrom:(NSString *)key {
-    NSMutableOrderedSet<NSString *> *keys = [NSMutableOrderedSet orderedSetWithObject:key];
-    for (NSUInteger i = 0; i < keys.count; i++) {
+- (void)collectKeysReachableFrom:(NSString *)key into:(NSMutableOrderedSet<NSString *> *)keys {
+    if ([keys containsObject:key]) return;
+    NSUInteger start = keys.count;
+    [keys addObject:key];
+    for (NSUInteger i = start; i < keys.count; i++) {
         for (HJDNSAddress *address in _addresses[keys[i]]) {
             if (address->_mapKey && _addresses[address->_mapKey]) [keys addObject:address->_mapKey];
         }
     }
-    return keys.array;
 }
 
 #pragma mark -

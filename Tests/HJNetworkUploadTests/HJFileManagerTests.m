@@ -5,6 +5,7 @@
 
 #import <XCTest/XCTest.h>
 #import <UIKit/UIKit.h>
+#import <sys/stat.h>
 #import <HJNetwork/HJUpload.h>
 
 static NSString *HJTestRoot;
@@ -67,8 +68,15 @@ static NSString *HJTestRoot;
     XCTAssertEqualObjects(deep, expected);
     XCTAssertNil([HJFileManager listFilesInDirectoryAtPath:[self path:@"missing"] deep:NO]);
     XCTAssertNil([HJFileManager listFilesInDirectoryAtPath:[self path:@"missing"] deep:YES]);
+    // [N-L21] Correctly spelled API and deprecated forwarding alias
+    XCTAssertEqualObjects([HJFileManager listFilesInCustomDirectoryAtPath:[self path:@"missing"] deep:NO], @[]);
+    XCTAssertEqualObjects([HJFileManager listFilesInCustomDirectoryAtPath:HJTestRoot deep:NO], @[@"a"]);
+    XCTAssertEqualObjects([NSSet setWithArray:[HJFileManager listFilesInCustomDirectoryAtPath:HJTestRoot deep:YES]], expected);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations" // Intentionally verifying deprecated alias forwarding behavior
     XCTAssertEqualObjects([HJFileManager listFilesInCoustomDirectoryByDeep:[self path:@"missing"] deepBool:NO], @[]);
     XCTAssertEqualObjects([HJFileManager listFilesInCoustomDirectoryByDeep:HJTestRoot deepBool:NO], @[@"a"]);
+#pragma clang diagnostic pop
 }
 
 - (void)testClearDirectories {
@@ -388,6 +396,29 @@ static NSString *HJTestRoot;
     NSError *error = nil;
     XCTAssertFalse([HJFileManager createFileAtPath:[self path:@"image"] content:[UIImage new] error:&error]);
     XCTAssertNotNil(error);
+}
+
+/// [M19] Unreadable directory must report error (not empty / 0), and sizeOfDirectory must exclude subdir inodes.
+- (void)testUnreadableDirectoryReportsErrorAndExcludesSubdirInodes {
+    NSString *sub = [self path:@"sub/inner"];
+    XCTAssertTrue([HJFileManager createDirectoryAtPath:sub]);
+    [self write:@"12345" to:@"sub/inner/data.txt"];
+    XCTAssertEqualObjects([HJFileManager sizeOfDirectoryAtPath:[self path:@"sub"]], @5, @"subdir inode sizes must not be added");
+
+    NSString *locked = [self path:@"locked"];
+    XCTAssertTrue([HJFileManager createDirectoryAtPath:locked]);
+    [self write:@"abc" to:@"locked/secret.txt"];
+    XCTAssertEqual(chmod(locked.fileSystemRepresentation, 0000), 0);
+
+    NSError *emptyErr = nil;
+    XCTAssertFalse([HJFileManager isEmptyItemAtPath:locked error:&emptyErr]);
+    XCTAssertNotNil(emptyErr);
+
+    NSError *sizeErr = nil;
+    XCTAssertNil([HJFileManager sizeOfDirectoryAtPath:locked error:&sizeErr]);
+    XCTAssertNotNil(sizeErr);
+
+    chmod(locked.fileSystemRepresentation, 0755);
 }
 
 @end

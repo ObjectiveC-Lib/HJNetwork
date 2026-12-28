@@ -16,3 +16,11 @@ void HJTestConcurrently(size_t iterations, void (^block)(size_t i)) {
     }
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
 }
+
+NSUInteger HJTestLength(NSUInteger length, NSUInteger lengthForThreadSanitizer) {
+#if __has_feature(thread_sanitizer)
+    return lengthForThreadSanitizer;
+#else
+    return length;
+#endif
+}

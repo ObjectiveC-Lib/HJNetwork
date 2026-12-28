@@ -26,6 +26,7 @@ typedef NSDictionary * _Nullable (^HJUploadPreprocessBlock)(HJUploadFileBlock * 
 typedef HJCoreRequest * _Nullable (^HJUploadRequestBlock)(HJUploadFileFragment * _Nullable fragment);
 
 /// 一次上传，由 HJUploadManager 创建，也可以用自己的 HJTaskManager 运行。再次运行时只发送还没有成功的分片。
+/// 每次运行使用 startTask 时的 taskProgress 和 taskCompletion，之后再设置只用于下一次运行。
 /// 自己的 HJTaskManager 默认优先级较低，设备忙时可能晚几秒才开始，用户在等结果时把 qualityOfService 设为 NSQualityOfServiceUserInitiated。
 /// 可以归档，在应用重新启动后继续：解档后重新设置 config、preprocess 和 request，再用 HJTaskManager 运行。
 /// 创建后文件不能变：大小、修改时间、状态变更时间（ctime）或文件编号不同时以失败结束，错误码是 NSFileReadCorruptFileError，

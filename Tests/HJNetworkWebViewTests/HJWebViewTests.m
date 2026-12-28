@@ -6,6 +6,7 @@
 #import <XCTest/XCTest.h>
 #import <HJNetwork/HJProtocol.h>
 #import <HJNetwork/WKWebView+CustomScheme.h>
+#import "HJTestServer.h"
 
 @interface HJWebViewTestProtocol : HJURLProtocol
 - (void)answerPage;
@@ -82,6 +83,19 @@ static dispatch_block_t HJWebViewSendTheRest;
 @property (nonatomic, strong) XCTestExpectation *loaded;
 @end
 
+static NSString *HJWebViewRedirectTarget;
+@interface HJWebViewRedirectProtocol : HJURLProtocol
+@end
+@implementation HJWebViewRedirectProtocol
+- (void)answerRedirect {
+    NSURL *target = [NSURL URLWithString:HJWebViewRedirectTarget];
+    NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:self.request.URL statusCode:302 HTTPVersion:@"HTTP/1.1"
+                                                            headerFields:@{ @"Location": target.absoluteString }];
+    [self.client URLProtocol:self wasRedirectedToRequest:[NSURLRequest requestWithURL:target] redirectResponse:response];
+    [self.client URLProtocolDidFinishLoading:self];
+}
+@end
+
 @implementation HJWebViewTests
 
 - (void)tearDown {
@@ -123,7 +137,8 @@ static dispatch_block_t HJWebViewSendTheRest;
     webView.navigationDelegate = self;
     self.loaded = [self expectationWithDescription:@"loaded from HJURLProtocol"];
     [webView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"hjweb://page/index"]]];
-    [self waitForExpectations:@[self.loaded] timeout:15];
+    // The first web page after the boot of a simulator starts the WebKit processes, which took 27 s on CI
+    [self waitForExpectations:@[self.loaded] timeout:120];
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
@@ -216,6 +231,27 @@ static dispatch_block_t HJWebViewSendTheRest;
     }
     XCTAssertNil(weakView);
     XCTAssertNil(weakHandler);
+}
+
+/// [M10] Custom scheme loader must refuse cross-scheme redirects (e.g. hjweb:// -> http://).
+- (void)testCustomSchemeRefusesCrossSchemeRedirect {
+    HJTestServer *server = [HJTestServer serverWithHandler:^(HJTestServerRequest *request) {
+        return [HJTestServerResponse text:@"cross-origin-secret"];
+    }];
+    HJWebViewRedirectTarget = [server.baseUrl stringByAppendingString:@"/secret"];
+    WKWebView.customSchemeEnabled = YES;
+    [WKWebView registerCustomScheme:@"hjweb"];
+    [HJProtocolManager registerCustomScheme:@"hjweb" selector:@selector(answerRedirect)];
+    WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
+    [WKWebView configureCustomSchemesInConfiguration:configuration protocolClass:HJWebViewRedirectProtocol.class];
+    id<WKURLSchemeHandler> handler = [configuration urlSchemeHandlerForURLScheme:@"hjweb"];
+    WKWebView *webView = [WKWebView new];
+    HJWebViewTestTask *task = [HJWebViewTestTask new];
+    task.request = [NSURLRequest requestWithURL:[NSURL URLWithString:@"hjweb://page/start"]];
+    [handler webView:webView startURLSchemeTask:task];
+    XCTAssertTrue([self waitUntil:^{ return task.ended; }]);
+    XCTAssertEqual(server.requests.count, 0, @"must not follow redirect to http://");
+    [server stop];
 }
 
 @end

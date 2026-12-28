@@ -37,8 +37,14 @@ static NSString *HJStampOfFile(NSString *path) {
             self.status = HJUploadStatusFailure;
         } else {
             HJUploadConfig *settings = HJUploadSettingsOfConfig(config);
-            [self fetchFileInfo:path settings:settings];
-            [self cutFragmentsWithSettings:settings];
+            if ([self fetchFileInfo:path settings:settings]) {
+                [self cutFragmentsWithSettings:settings];
+            } else {
+                self.error = [NSError errorWithDomain:NSCocoaErrorDomain
+                                                 code:NSFileReadNoSuchFileError
+                                             userInfo:@{ NSFilePathErrorKey: path ?: @"" }];
+                self.status = HJUploadStatusFailure;
+            }
         }
     }
     return self;
@@ -69,8 +75,8 @@ static NSString *HJStampOfFile(NSString *path) {
     return error;
 }
 
-/// 获取文件信息
-- (void)fetchFileInfo:(NSString *)path settings:(HJUploadConfig *)settings {
+/// 获取文件信息；文件在校验后失效时返回 NO
+- (BOOL)fetchFileInfo:(NSString *)path settings:(HJUploadConfig *)settings {
     /// 存取文件路径：相对于所在文件夹，因为应用容器的路径会变。Caches 在 Library 里，所以要先判断。
     self.dirType = HJDirectoryTypeNone;
     self.path = path;
@@ -85,8 +91,10 @@ static NSString *HJStampOfFile(NSString *path) {
     }
     
     /// 文件大小
-    self.fileStamp = HJStampOfFile(path);
-    self.size = (unsigned long long)self.fileStamp.longLongValue;
+    NSString *stamp = HJStampOfFile(path);
+    if (!stamp) return NO;
+    self.fileStamp = stamp;
+    self.size = (unsigned long long)stamp.longLongValue;
     self.bufferSize = settings.bufferSize;
     self.cryptoEnable = settings.cryptoEnable;
     self.cryptoSize = self.cryptoEnable ? HJUploadCryptoDataSize(self.config, self.size) : 0;
@@ -98,6 +106,7 @@ static NSString *HJStampOfFile(NSString *path) {
     self.fileType = [self fileTypeOfExtension:self.name.pathExtension.lowercaseString];
     
     self.blockId = HJUploadCreateId(self.path);
+    return YES;
 }
 
 - (HJFileType)fileTypeOfExtension:(NSString *)extension {

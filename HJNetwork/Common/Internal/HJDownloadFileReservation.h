@@ -9,6 +9,10 @@ FOUNDATION_EXPORT NSString *HJPathKey(NSString *path);
 FOUNDATION_EXPORT NSArray<NSNumber *> *HJFileIdentity(const struct stat *info);
 FOUNDATION_EXPORT NSArray<NSNumber *> * _Nullable HJFileIdentityAtPath(NSString *path);
 
+/// What identifies `path` within the sandbox at `home`, nil if it is somewhere else. The system can move the sandbox, for
+/// example when the app is updated, but not what is in it.
+FOUNDATION_EXPORT NSString * _Nullable HJPathInSandbox(NSString *path, NSString *home);
+
 /// The folder in the temporary directory for files that are not finished
 FOUNDATION_EXPORT NSString *HJIncompleteFilesFolder(void);
 /// A new name that no other process knows, on the volume of `path`, so the file can be renamed to `path`. In the temporary

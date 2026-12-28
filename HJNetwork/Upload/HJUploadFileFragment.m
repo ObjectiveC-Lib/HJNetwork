@@ -13,6 +13,7 @@
 #import "HJNetworkUtility.h"
 #endif
 #import "HJUploadPrivate.h"
+#include <limits.h>
 
 @implementation HJUploadFileFragment
 
@@ -23,10 +24,16 @@
 
 /// The file is open only here: an app can have few open files, and a file can have many fragments
 - (NSData *)fetchData:(NSUInteger)length offset:(unsigned long long)offset {
+    if (offset > self.size || self.offset > ULLONG_MAX - offset) return nil;
     NSString *path = self.block.absolutePath;
     NSFileHandle *file = path ? [NSFileHandle fileHandleForReadingAtPath:path] : nil;
-    if (![file seekToOffset:self.offset + offset error:NULL]) return nil;
-    NSData *data = [file readDataUpToLength:length error:NULL];
+    if (!file) return nil;
+    unsigned long long remaining = self.size - offset;
+    NSUInteger clampedLength = (NSUInteger)MIN((unsigned long long)length, remaining);
+    NSData *data = nil;
+    if ([file seekToOffset:self.offset + offset error:NULL]) {
+        data = clampedLength > 0 ? [file readDataUpToLength:clampedLength error:NULL] : [NSData data];
+    }
     [file closeAndReturnError:NULL];
     return data;
 }
@@ -35,15 +42,45 @@
     return HJUploadCryptoData(self.block.config, data);
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations" // MD5, for comparing files with the server, not for security
+- (nullable NSString *)streamingMD5 {
+    NSString *path = self.block.absolutePath;
+    NSFileHandle *file = path ? [NSFileHandle fileHandleForReadingAtPath:path] : nil;
+    if (!file) return nil;
+    if (![file seekToOffset:self.offset error:NULL]) {
+        [file closeAndReturnError:NULL];
+        return nil;
+    }
+    CC_MD5_CTX context;
+    CC_MD5_Init(&context);
+    unsigned long long remaining = self.size;
+    static const NSUInteger kChunkSize = 64 * 1024;
+    BOOL ok = YES;
+    while (remaining > 0) {
+        @autoreleasepool {
+            NSUInteger toRead = (NSUInteger)MIN((unsigned long long)kChunkSize, remaining);
+            NSData *chunk = [file readDataUpToLength:toRead error:NULL];
+            if (chunk.length == 0) {
+                ok = NO;
+                break;
+            }
+            CC_MD5_Update(&context, chunk.bytes, (CC_LONG)chunk.length);
+            remaining -= chunk.length;
+        }
+    }
+    [file closeAndReturnError:NULL];
+    return ok ? HJUploadFinalMD5String(&context) : nil;
+}
+#pragma clang diagnostic pop
+
 - (NSString *)MD5 {
     NSString *md5 = self.knownMD5;
     if (!md5) {
         if (self.isSingle) {
             md5 = self.block.MD5;
         } else {
-            @autoreleasepool {
-                md5 = HJNetworkMD5Data([self fetchData]);
-            }
+            md5 = [self streamingMD5];
         }
         self.knownMD5 = md5;
     }

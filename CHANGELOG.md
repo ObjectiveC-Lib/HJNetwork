@@ -1,8 +1,38 @@
 # 更新记录
 
-## 3.0.0（未发布）
+## 3.0.0
 
 从 2.1.19 升级时，先看「升级说明」，大部分改动集中在删除旧接口和修正错误的默认行为。
+
+### 不兼容改动
+
+下面是最容易影响使用者的改动，全部细节见「升级说明」。
+
+| 改动 | 需要做什么 |
+| --- | --- |
+| 最低 iOS 15，依赖 AFNetworking 4.0.4、HJCache 3.1、HJTask 2.2 | 提高 App 的最低版本，执行 `pod update AFNetworking HJCache HJTask --repo-update` |
+| 删除、改名了一批旧接口，一些模块不再互相依赖 | 按「环境和依赖」「删除和改名」逐项替换 |
+| 一批属性、参数和返回值标了 `nullable`，或去掉了 `nullable` | 在 Swift 中调整可选值的处理 |
+| `HJURLProtocol`：没有 `Content-Length` 的 POST 数据流超过 10 MiB 时失败，错误码 `NSURLErrorRequestBodyStreamExhausted` | 上传大文件时设置 `Content-Length` |
+| 登记自定义 scheme 时，裸域名（例如 `www.example.com`）不再匹配 http、https 请求 | 传带 scheme 的地址，例如 `https://www.example.com` |
+| 使用 DNS 时，Cookie 按原来的域名读写，不再按 IP。是否发送带 `Secure` 的 Cookie 按实际连接判断 | 不要再按 IP 读写 Cookie。`https` 地址映射到 `http` 节点、又需要这些 Cookie 时，换成 `https` 节点 |
+| 使用 DNS 时，换成节点地址的请求不再读取系统的 URL 缓存（`NSURLCache`），响应改按原地址保存 | 需要直接使用缓存的响应时，用 `HJBaseRequest` 的 `cacheTimeInSeconds`，或把缓存策略设为 `NSURLRequestReturnCacheDataDontLoad`。升级后第一次启动时调用一次 `[NSURLCache.sharedURLCache removeAllCachedResponses]`，清掉旧版本存下的内容，自己设置的 `URLCache` 也一样 |
+| 使用 DNS 时，缓存策略是 `NSURLRequestReturnCacheDataDontLoad` 的请求只能读到自己域名的响应，没有就以 `NSURLErrorResourceUnavailable` 失败。使用 `HJURLProtocol` 时读不到之前经过节点取得的响应 | 需要联网时换成其他策略 |
+| `HJURLProtocol` 使用 DNS 时，App 自己设置的 `Host` 在同一个服务器内跳转后保留，以前会换成域名或 IP | 跳转后需要其他 `Host` 时，在会话代理的重定向方法里修改 |
+| 使用 DNS 时，`http://a.test@1.2.3.4/path` 这种写法的请求不再读写系统的 URL 缓存，每次都联网。策略是 `NSURLRequestReturnCacheDataDontLoad` 时以 `NSURLErrorResourceUnavailable` 失败 | 需要系统缓存时请求域名本身，由 `HJDNSResolveManager` 或 `dnsNodeBlock` 换成 IP |
+| `resumableDownloadPath` 请求下载换了 DNS 节点后从头下载 | 需要换节点续传时用 `HJDownloadSessionManager`，服务器要返回强 `ETag` |
+| DNS 节点的 `url` 不是带主机名的 `http`、`https` 地址时，按原地址请求并输出日志 | 返回完整的地址，例如 `https://1.2.3.4/path`，不能只返回 `1.2.3.4` |
+| `HJUploadFileSource`、`HJRetryRequestSource` 在 `startTask` 时取出 `taskProgress` 和 `taskCompletion`，之后再设置只用于下一次运行 | 自己调用 `startTask` 时，先设置好这两个属性。用 `HJTaskManager` 运行时不用改 |
+| 没有传 `cachePath` 的断点文件和 `resumableDownloadPath` 的断点换了文件名 | 不用改，旧文件会自动找到。自己按路径计算文件名的代码要去掉，改为传 `cachePath` |
+| `extendedDataForKey:` 只解码列出的系统类型，其他类型返回 `nil` | 自定义类型支持 `NSSecureCoding`，改用 `extendedDataOfClass:forKey:` 读取 |
+| `HJNetworkCache` 读回的数据、字符串和容器都不可变 | 要修改时先 `mutableCopy`，嵌套的容器也要逐层复制，否则会崩溃 |
+| `requestAccessories` 返回副本，修改它不影响请求 | 用 `addAccessory:`，或修改后重新赋值 |
+| 批量和链式请求执行中，再次启动不起作用，也不会换掉回调 | 需要重新开始时先 `stop` |
+| 批量和链式请求 `stop` 后会走一次失败回调 | 在失败回调里用 `error` 的错误码 `NSURLErrorCancelled` 区分取消 |
+| 会话里有 Cookie 时，要能分清账户才缓存响应 | 在 `cacheSensitiveData` 里返回账户标识 |
+| 重试默认只用于 GET、PUT 等幂等请求 | 服务端能保证重复提交安全时，用 `shouldRetryBlock` 为 POST 启用 |
+| 自签名证书和抓包证书需要登记或打开开关才信任 | 见「证书」 |
+| `HJFileManager` 有子目录不可读时，文件夹大小返回 `nil`；移动文件时目标已存在则失败 | 处理 `nil`；需要覆盖时传 `overwrite:YES` |
 
 ### 升级说明
 
@@ -85,6 +115,43 @@
 - 同一个请求同时放进多个批量或链式请求时，会重新发送，它们都得到最后一次的结果。其中一个调用 `stop`，这个请求对其他几个也算取消。以前先开始的那个一直没有回调。
 - `HJChainRequest.requestArray` 返回不可变的副本，不再标 `nullable`，Swift 中要去掉可选值的处理。
 - `startWithWillStart:willStop:success:failure:didStop:` 的 block 只对这一次 `start` 有效。
+- 修正 4 处公开头文件可空性标注（Swift 签名同步变化）：
+  - `HJCoreRequest.cacheFileNameFilterForRequestArgument:` 参数与返回值改为 `nullable`（Swift 中为 `(Any?) -> Any?`）。
+  - `HJNetworkAgent.buildRequestUrl:` 返回值改为 `nullable`（Swift 中为 `String?`）。
+  - `HJBatchRequest.initWithRequestArray:` 返回值改为 `nullable`（Swift 中为可失败构造器 `init?(request:)`）。
+  - `HJCredentialChallenge.isIPAddress:` 参数改为 `nullable`（Swift 中接受 `String?`）。
+- `requestAccessories` 读写与增删全面加锁：`requestAccessories` getter 返回可变副本、setter 拷贝传入数组，请通过 `addAccessory:` 或直接赋值修改。`HJRequestAccessory` 的 `requestWillStart:` 在 `start` 调用线程同步触发，`requestWillStop:`/`requestDidStop:` 在 `stop` 调用线程同步触发、正常结束时在主队列触发；完成回调与 delegate 仍在主队列触发。
+- `HJBatchRequest`、`HJChainRequest` 执行中再次调用 `start` 或其他 `startWith…` 方法不起作用，也不会换掉正在使用的 `loadMore`、回调和 accessory。多个线程同时启动时只有一个生效。`HJBatchRequest` 子类重写了 `start` 时，没有在执行的批量请求调用 `startWith…` 方法仍会调用它。
+- `HJNetworkCache` 的 `extendedDataForKey:` 只按安全归档解码下面的类型（包括放在容器里）：`NSDictionary`、`NSArray`、`NSSet`、`NSOrderedSet`、`NSString`、`NSAttributedString`、`NSNumber`、`NSValue`、`NSDate`、`NSData`、`NSURL`、`NSUUID`、`NSNull`、`NSError`、`NSIndexSet`、`NSLocale`。含有其他类型时返回 `nil` 并输出日志，这些类型用 `extendedDataOfClass:forKey:` 读取。
+- `setObject:forKey:withExtendedData:` 保存的是不可变的副本，包括嵌套的数据、字符串和容器，之后修改原来的对象不影响缓存。因此读回的也不可变，例如存入 `NSMutableArray`，读回的是 `NSArray`，直接修改会崩溃，要先 `mutableCopy`。以前在写入磁盘前后，读回的可能是原来的可变对象。
+- `HJURLProtocol` 的缓存策略检查改为大小写不敏感读取 `Cache-Control`（兼容 HTTP/2 小写头），并限制仅缓存 `GET`/`HEAD` 响应。
+- `WKWebView+CustomScheme` 拒绝跨 scheme 的 3xx 自动重定向（特别是从自定义协议重定向到 `http`/`https`），防止自定义协议同源绕过。
+- 多文件上传完成时，`HJUploadFileSource.callbackInfo`（及任务完成回调的 `info`）改为合并所有文件分片的回调信息，不再丢弃前序文件结果；单文件上传格式保持兼容。
+- 使用 DNS 把域名换成 IP 时，Cookie 按原来的域名读写，不再按 IP，同一个 IP 上的不同域名不会用到对方的 Cookie。`HJURLProtocol`、`HJHTTPSessionManager`、`HJDownloadSessionManager` 和 `HJNetworkAgent` 都一样，响应缓存和断点续传也按原来的域名判断有没有 Cookie。需要注意：
+  - 带 `Secure` 的 Cookie 只在实际连接是 https 时发送，保存时也按实际连接处理。`https` 地址映射到 `http` 节点时不会发送它们。
+  - 会话的 `HTTPAdditionalHeaders` 里有 `Cookie`、请求自己没有时，只发送会话的这一个，和不用 DNS 时一样。
+- 使用 DNS 把地址换成节点的地址时，请求不再读取系统的 URL 缓存，也不再按节点的地址保存。系统只按 URL 缓存，同一个节点上的不同域名会读到对方的响应。换成另一个域名、不处理 Cookie 的请求也一样，`HJURLProtocol`、`HJHTTPSessionManager`、`HJDownloadSessionManager` 和 `HJNetworkAgent` 都一样。需要注意：
+  - 实际发送的请求的缓存策略变为 `NSURLRequestReloadIgnoringLocalCacheData`，服务器不会收到多余的请求头。重定向到其他服务器后恢复原来的策略。节点的协议、主机、端口和路径都和原地址相同，`host` 也没有指定其他域名时不变。
+  - 原地址是 `http://a.test@1.2.3.4/path` 时，节点只去掉用户名，`host` 是 `a.test`。以前这种请求照常使用缓存，`b.test@1.2.3.4` 会读到 `a.test` 的响应。现在不读缓存，响应也不保存。缓存策略是 `NSURLRequestReturnCacheDataDontLoad` 的请求会失败；如果 App 不使用 DNS 请求过同一个地址，`HJHTTPSessionManager`、`HJDownloadSessionManager` 和 `HJNetworkAgent` 的这种请求可能读到那时保存的内容。地址里没有用户名、`dnsNodeBlock` 只指定另一个 `host` 时也一样，经过 `HJURLProtocol` 时也可能读到。在 `HJURLProtocol` 中只影响它自己的会话；在同一个 IP 内跳转后，`Host` 仍是 `a.test`，以前会丢掉；跳转的地址自己带用户名时以它为准。带密码的 `user:password@host` 不受影响。已知限制：`HJHTTPSessionManager`、`HJDownloadSessionManager` 和 `HJNetworkAgent` 从 `http://a.test@1.2.3.4/path` 跳到同一个 IP 的 `http://b.test@1.2.3.4/path` 时，仍发送 `Host: a.test`。
+  - `HJHTTPSessionManager`、`HJDownloadSessionManager` 和 `HJNetworkAgent` 把系统允许缓存、App 的 `setDataTaskWillCacheResponseBlock:` 也没有拒绝的响应，按原地址存进会话的 `URLCache`。缓存策略是 `NSURLRequestReturnCacheDataDontLoad` 的请求不使用节点，按原地址能读到这些响应。同一地址以后不使用节点时，也可能读到。
+  - 从缓存读到的响应，`response.URL` 是保存时的节点地址。
+  - 重定向只按最后的地址保存，所以用 `NSURLRequestReturnCacheDataDontLoad` 请求会跳转的旧地址时找不到。`HEAD` 请求、带 `Vary: *` 的响应和没有内容的响应（例如 304）不保存，之前存下的响应不变。App 在重定向的 block 里换了地址或 `Host`、或者返回全新的请求时，无法确定属于哪个域名，也不保存。
+  - 系统的限制：缓存里有这个地址的响应，但 `Vary` 指定的请求头和这次不同时，`NSURLRequestReturnCacheDataDontLoad` 的请求仍会联网，连接的是原地址。存下的是没有继续跳转的 301、308 时也可能这样。不使用 DNS 时也一样。
+  - `resumableDownloadPath` 的下载是系统的下载任务，系统不缓存它的响应。
+  - `HJURLProtocol` 不变的部分：任务的 `currentRequest.URL` 仍是节点的地址（重定向后除外，这时是原域名的地址），缓存策略不变，响应仍由系统存进 App 会话的缓存，并询问它的 `willCacheResponse`。经过 `HJURLProtocol` 的请求不使用这些内容，不同的域名不会读到对方的响应，策略是 `NSURLRequestReturnCacheDataDontLoad` 时也读不到，会失败。它们存在节点的地址下，所以 App 直接请求节点的地址时，不论是否经过 `HJURLProtocol`，只要用同一个 `URLCache`，就可能读到某个域名的响应，以前也是这样。
+  - 旧版本按节点地址存下的响应不会再被使用 DNS 的请求读到。直接请求节点的地址时仍可能读到，用 `removeAllCachedResponses` 清掉。
+  - `HJNetworkCache` 的响应缓存和不使用 DNS 的请求不受影响。
+- `HJURLProtocol` 使用 DNS 时，App 自己设置的 `Host` 在同一个服务器内跳转后保留，和系统以及 `HJHTTPSessionManager` 等一致。以前会换成域名或 IP。需要注意：
+  - 相对地址、原来的域名、节点的地址都算同一个服务器。跳到其他域名、服务器、端口或协议时仍然去掉，`http://b.test@1.2.3.4/path` 这种另一个域名的写法也一样。
+  - 在重定向方法里把地址改到其他服务器时，要同时去掉或修改 `Host`，否则新的地址会收到原来的 `Host`，和不使用 DNS 时一样。
+  - `https` 的证书按这个 `Host` 校验，和跳转前的请求一样。
+  - 保留了 `Host` 的跳转请求不读写库自己会话的缓存，因为同一个地址的响应可能属于不同的 `Host`。
+- `HJURLProtocol` 使用 DNS 时，下面两种跳转会把请求发给错误的域名：
+  - `http://a.test` 跳到同一个节点的 `http://b.test@1.2.3.4/path` 时，仍发给 `a.test`，现在发给 `b.test`。用户名是带点的域名，并且 `dnsNodeBlock` 对这个地址返回的 `host` 就是它，才当作域名；`HJDNSResolveManager` 是这样返回的。所以 `john.doe` 这种带点的账号也会当作域名。
+  - 跳转地址写出默认端口（`http://1.2.3.4:80/path`、`https://1.2.3.4:443/path`）时，没有换回原来的域名，`Host` 是 IP。
+- `HJURLProtocol` 使用 DNS 时，可以复制任务的 `currentRequest`、改掉 `URL` 再发送。新地址仍在同一个节点上时保留原来的域名；换到其他服务器时去掉库加上的 `Host`，并重新查 DNS。App 自己设置的 `Host` 和 `Cookie` 保留。
+- `HJURLProtocol` 等待请求体数据时，设备睡眠的时间不计入超时。
+- `HJURLProtocol` 的请求跳转时，偶尔会以“已取消”（`NSCocoaErrorDomain` 3072）失败；用 `HJNetwork/WebViewIntercept` 拦截的网页，每次跳转都会这样失败。App 拒绝跳转时仍以这个错误结束，最多晚约 0.1 秒收到；用 `NSURLConnection` 时晚约 3 秒。网页的 `decidePolicyForNavigationAction` 超过 3 秒才同意跳转时，仍会失败。
 - `HJRequestAccessory`、`animatingView`、`animatingText` 标了 `nullable`，Swift 中需要处理可选值。
 - 命中缓存时，accessory 的 `willStart`、`willStop`、`didStop` 也会调用。
 - 设置了缓存时间的请求，`start` 在后台读缓存，不再卡住当前线程。请求的参数在 `start` 返回前就已确定。需要注意：
@@ -93,7 +160,7 @@
   - 同时开始的多个请求都命中缓存时，回调顺序不一定是开始的顺序。
   - `start` 不再调用 `loadCacheWithError:`，没有命中时也不再调用 `startWithoutCache`。重写过这两个方法的子类需要调整。
 - `requestTask`、`currentRequest`、`originalRequest`、`response` 标为 `nullable`，在 Swift 中变为可选值。
-- `dnsNodeBlock` 返回无效地址时按原地址请求，以前直接失败。
+- `dnsNodeBlock` 返回无效地址时按原地址请求，并输出日志，以前直接失败。节点地址必须是带主机名的 `http`、`https` 地址，`1.2.3.4`、`ftp://1.2.3.4` 都算无效，这时也不带节点的 `host`。所有使用 DNS 的模块都一样。
 - 缓存键按 URL、HTTP 方法、请求头、请求体和 `cacheSensitiveData` 计算，旧请求缓存会失效一次。使用 DNS 时按原地址计算，换节点不影响缓存。
 - 同一存储实例中，多个请求并发更新同一个缓存键时，较新请求写入或使缓存失效后，较早请求的结果不能再覆盖或删除它。手动保存的数据也比已经在进行的请求新。请求失败时保留原缓存。调用存储时不持有锁，同一个键正在写入时，后来的保存会直接返回，由正在写入的线程接着写。
 - 刷新成功后，如果响应带 `Cache-Control: no-cache`、`no-store` 或无法安全复用的 `Vary`，已有缓存也会失效。自定义存储可实现 `invalidateItemForKey:` 删除旧条目。只实现原有两个方法的存储会收到空数据、空元数据的占位项，覆盖旧条目和仍在排队的写入。每个存储最多跟踪 1024 个键，达到上限后即使读取不到旧条目也会发送失效占位项。
@@ -121,6 +188,8 @@
 - `resumableDownloadPath` 只在自动续传的 `206` 响应范围与请求匹配、覆盖到文件末尾且落盘长度符合声明时才替换原文件。意外收到 `206` 或续传不完整时保留原文件并返回错误。调用方主动设置 `Range` 时仍可下载指定片段，此时不使用自动续传。
 - 请求下载按包含 `Cache-Control` 的请求头区分断点，增加、删除或修改请求头后从头下载。响应带 `Vary: Accept-Encoding`、`Vary: Origin` 等字段时仍可续传。
 - `resumableDownloadPath` 请求下载遇到会话自动发送的 Cookie 时从头下载，不读写断点。重定向后的下载和带 `Set-Cookie`、`Vary: Cookie` 或 `Vary: *` 的响应也不保存断点。升级前的请求下载断点不再复用。断点只使用一次，续传再次中断时保存新的断点；新断点不能保存时下次从头下载，没有收到响应时保留原断点。续传过程中 App 被终止，下次也从头下载。
+- `resumableDownloadPath` 请求下载的断点只在 DNS 节点不变时使用。节点变化后删除断点，从头下载。以前系统会继续连接旧节点，旧节点失效后一直失败。
+- 断点的文件名按目标文件在沙盒里的位置计算，系统在更新或恢复 App 时移动沙盒后仍能续传，`resumableDownloadPath` 和 `HJDownloadSessionManager`（没有传 `cachePath` 时）都一样。以前按完整路径计算，沙盒移动后找不到。沙盒以外的路径（例如 App Group）仍按完整路径计算。用旧文件名保存的断点仍能找到，但沙盒已经移动过的除外。
 - 多个请求下载共用一个断点文件时，新任务使用或保存过断点、或者下载完成后，旧任务不能再删除或覆盖断点。新任务没有可保存的进度时，旧任务的进度仍会保存。服务器返回错误状态码时不再删除其他任务保存的断点。
 - 请求下载先写到临时文件，再原子替换目标。提交前取消、下载失败或落盘失败时保留原有目标文件。提交后即使回调还在排队，调用 `stop` 也会收到成功结果。
 - 名字随机的临时文件放在系统临时目录，下载途中 App 被结束时由系统清理，不会一直留在目标文件或 `cachePath` 旁边。目标在另一个卷上时仍放在它旁边。
@@ -160,7 +229,9 @@
 
 - `HJFileManager` 移动文件时，目标已存在会返回 `NO` 并保留源文件。需要覆盖时传 `overwrite:YES`。
 - `HJFileManager` 不再抛异常：源文件不存在、内容为 `nil` 或类型不支持时返回 `NO` 和 `NSError`。路径为 `nil` 或空也按失败处理。
+- `HJFileManager` 获取文件夹大小时，有任何一个子目录不可读就返回 `nil`，不再返回只算了一部分的大小。大小只计算文件，不再包括子文件夹本身。
 - `HJFileManager` 可能返回空值的方法标了 `nullable`，Swift 中需要处理可选值。
+- `HJFileManager` 新增正确拼写方法 `+listFilesInCustomDirectoryAtPath:deep:`（目录不存在返回 `@[]`、存在但不可读返回 `nil`，与 `listFilesInDirectoryAtPath:deep:` 区分）；原 `+listFilesInCoustomDirectoryByDeep:deepBool:` 标记为废弃并保留为转发别名。
 
 **配置**
 
@@ -193,11 +264,12 @@
 - 没有设置证书 handler 时，和其他请求使用同一套证书规则。
 - 请求头带 `Cache-Control: no-store` 时，响应不再缓存。
 - 没有设置 `Accept-Language` 时使用用户的系统语言，以前固定为 `en-us`。
-- `Content-Length` 不超过 10 MiB 的请求体先读进内存，遇到 307、308 重定向可以重新发送。更大的边读边发，遇到这类重定向，或服务器要求登录（401）后要重新发送时，立即失败，错误码是 `NSURLErrorRequestBodyStreamExhausted`。
-  - POST 以前不论多大都读进内存，上传大文件时可能因内存不足被系统结束。
-  - 其他方法以前遇到这些情况会一直等到超时。
-  - 长度未知时，POST 仍然读进内存，其他方法边读边发。上传大文件时请设置 `Content-Length`。
+- 请求体是数据流（`HTTPBodyStream`）时，`Content-Length` 不超过 10 MiB 的先读进内存，遇到 307、308 重定向可以重新发送。更大的边读边发，遇到这类重定向，或服务器要求登录（401）后要重新发送时，立即失败，错误码是 `NSURLErrorRequestBodyStreamExhausted`。
+  - **没有设置 `Content-Length` 的 POST 也先读进内存，超过 10 MiB 时失败，错误码是 `NSURLErrorRequestBodyStreamExhausted`。上传大文件时请设置 `Content-Length`。** 以前不论多大都读进内存，可能因内存不足被系统结束。
+  - 没有设置 `Content-Length` 的其他方法边读边发，没有大小限制。
+  - PUT 等其他方法以前遇到这类重定向，或要重新发送时，会一直等到超时。
   - 请求体在后台读取，不影响同一个 session 的其他请求。以前数据流没有数据时，其他请求也要等，超时和取消都无效。
+  - 数据流在同一个后台线程打开、读取和关闭。App 自己的数据流如果在 `read:maxLength:` 里等待，取消和超时会立即回调，但要等它返回后才关闭。
   - 自定义 scheme 的方法被调用时，`self.request.HTTPBody` 已经是读好的数据。子类自己重写 `startLoading` 时，拿到的是数据流。
 - 带请求体的请求，超时时间按请求的 `timeoutInterval` 计算，只计算没有进展的时间。session 的 `timeoutIntervalForRequest` 对这些请求不起作用。
 - `sessionConfiguration` 设置时会复制，读取时返回副本。修改后要重新设置才生效。
@@ -205,6 +277,7 @@
 - 调试日志除了 `debugLogEnabled`，还要打开 `HJNetworkLog.enabled`。日志不再写到 stderr。
 - `HJURLProtocolDelegate` 证书回调里的 `credential` 标了 `nullable`，Swift 中类型变为可选值。
 - App 自定义的 scheme 改用公开的 `WKURLSchemeHandler`：先设置 `WKWebView.customSchemeEnabled = YES`，登记 scheme，再在创建 WebView 之前调用 `configureCustomSchemesInConfiguration:protocolClass:`。
+- `registerCustomScheme:selector:` 传裸域名（例如 `www.example.com`）时按 scheme 处理，不再匹配这个域名的 http、https 请求。要匹配它们，传带 scheme 的地址，例如 `https://www.example.com`。以前 `myapp` 和 `http://myapp/` 会互相冲突。
 - 自定义 scheme 的响应边接收边交给网页，不再全部读进内存。下载到一半出错时，网页可能已经收到前面的内容。
 - 拦截 http、https 仍然要用私有 API，放在单独的模块里，默认不开启。添加 `HJNetwork/WebViewIntercept` 后调用 `registerHTTPInterceptForScheme:`。`+registerCustomScheme:` 对 http、https 返回 `NO`。
 
@@ -220,6 +293,7 @@
 **重试和上传**
 
 - 只重试连接类错误和 408、425、429、5xx。需要其他规则时设置 `shouldRetryBlock`。
+- `HJUploadFileSource` 和 `HJRetryRequestSource` 每次运行都使用开始时的 `taskProgress` 和 `taskCompletion`。取消后马上再次提交时，上一次的结果不会结束新的一次，也不会改变它的 `status`、`error` 和 `callbackInfo`。不取消就再次调用 `startTask` 时，失败的一次仍会报告自己的错误。
 - `HJRetryRequestManager` 的 `requestProgress` 现在也会收到上传进度，以前只有下载进度。请求自己设置的进度回调也会调用，以前下载进度的回调会被替换。
 - 上传在 `preprocess` 里报错时不重试。
 - 多文件上传因失败提前结束时，排队中和正在发送的分片会标记为取消。只有全部分片成功的文件才标记为成功。再次运行会继续上传未成功的分片。
@@ -265,12 +339,116 @@
 
 ### 修复
 
-- **Common**：证书回调没有给出有效结果时，请求一直等到超时；`HJNetworkConfig` 循环引用，多线程修改连接设置时的数据竞争；`HJFileManager` 写入失败、删除 `nil` 路径也返回成功；`HJRetryPolicy` 多线程读取剩余次数时的数据竞争；重定向后复用连接时，`HJNetworkMetrics` 的 DNS、TCP、SSL 耗时是重定向之前的。
-- **Cache**：写入后立刻读取读不到；清空后旧数据重新写回；内容相同的响应共用附加信息；读取要等待排队中的写入和清空，也要等待其他缓存写完。
-- **Request**：`buildCustomUrlRequest` 和 PATCH 请求没有上传进度；调用 `resetURLSessionManager` 时，其他线程正好在发请求会崩溃；`start` 在当前线程读缓存，缓存忙时卡住主线程；代理没有实现可选方法、URL 无效时崩溃；空的批量或链式请求不回调；同一个请求在两个批量或链式请求里时，先开始的不回调；使用 DNS 时重定向到其他域名，带上旧的 Host，https 证书校验失败；链式请求结束后不能再次使用；每次带事件 block 的 `start` 都留下一个 accessory；不同服务器的相同路径共用缓存；两个文件下载到同一目录时内容拼错；配置证书锁定时崩溃。
-- **DNS**：没有域名的地址崩溃；映射互相指向时死循环；`https://host@ip:port` 端口被截断；Host 丢失非默认端口；晚到的旧映射覆盖新映射；传入的数组之后被修改时影响映射。
-- **Protocol**：一些格式异常的 URL（例如没有主机名）会让 Release 包崩溃；delegate 没有实现可选的证书方法时崩溃；调试日志一直保存见过的线程；注销没有登记过的 scheme 时死锁；证书被拒绝后一直等待；证书回调调用两次；重定向带上旧的 Host；PUT、PATCH 遇到 307、308 重定向时一直等到超时；上传时间超过 `timeoutInterval` 时，即使一直在发送也会超时失败；请求体的数据流没有数据时，同一个 session 的其他请求一起等待。
-- **Default**：请求进行中重置 session，回调丢失或弄混，其他线程同时发请求时崩溃；内容很小的上传有时收不到进度（Request 等用到上传进度的模块也已修复）；`constructingBodyWithBlock` 的内容没有发送；Host 残留到后续请求；使用 DNS 时重定向到其他域名带上旧的 Host。
-- **Download**：下载进行中重置 session，回调丢失或弄混；误删目录；写入失败当作成功；多线程下载崩溃；使用 DNS 时重定向到其他域名带上旧的 Host。
-- **RetryRequest**：优先级低于普通请求，设备忙时明显变慢；收不到上传进度；取消后泄漏或继续发送；key 重复导致请求互相取消。
-- **Upload**：优先级过低，设备忙时可能晚几秒才开始；文件不存在时崩溃；空文件不回调；进度重复累加；所有分片同时读进内存；流式上传重发时内容错误；多线程读取 `MD5` 时的数据竞争，可能崩溃。
+**Common**
+
+- 证书回调没有给出有效结果时，请求一直等到超时。
+- 证书回调返回 `@YES`、`@NO` 时被当作有效的处理方式。
+- 请求头写成 `Host` 时，IP 直连的证书校验没有使用它。
+- `HJNetworkConfig` 循环引用，多线程修改连接设置时可能崩溃。
+- `HJNetworkMD5Data` 对 4 GB 以上的数据结果错误。
+- `HJRetryPolicy` 的间隔是 `NaN`、无穷大或非常大时，重试的时间不确定；多线程读取剩余次数时有数据竞争。
+- `HJFileManager` 写入失败、删除 `nil` 路径也返回成功，不可读的目录当作空目录。
+- 重定向后复用连接时，`HJNetworkMetrics` 的 DNS、TCP、SSL 耗时是重定向之前的。
+- 用 SPM 集成时，使用 `HJNetworkVersionNumber`、`HJNetworkVersionString` 链接失败。
+
+**Cache**
+
+- 写入后立刻读取读不到。
+- 清空后旧数据重新写回。
+- 内容相同的响应共用附加信息。
+- 读取要等待排队中的写入和清空，也要等待其他缓存写完。
+- 保存后马上修改原来的对象，写进磁盘的是修改后的内容。
+
+**Request**
+
+- `buildCustomUrlRequest` 和 PATCH 请求没有上传进度。
+- 调用 `resetURLSessionManager` 时，其他线程正好在发请求会崩溃。
+- 多个线程同时启动、停止同一个请求，或读写 `requestAccessories` 时，会取消新的请求，甚至崩溃。
+- 缓存忙时，`start` 卡住主线程。
+- 缓存信息里没有创建时间时，过期的缓存仍被使用。
+- 代理没有实现可选方法、URL 无效、配置证书锁定、`jsonValidator` 里有不是类的内容，或 `requestAuthorizationHeaderFieldArray` 的内容不对时崩溃。
+- 空的批量或链式请求不回调；空的批量请求 `isDataFromCache` 返回 `YES`。
+- 多个线程同时启动一个批量或链式请求时，会执行多次。
+- 在批量请求的 delegate 里重新启动后，旧的回调得到新的结果。
+- 链式请求的 `stop` 会取消在 `requestWillStop:` 里重新启动的请求。
+- 链式请求结束后不能再次使用。
+- 同一个请求在两个批量或链式请求里时，先开始的不回调。
+- 每次带事件 block 的 `start` 都留下一个 accessory。
+- `clearCompletionBlock` 没有清除下载进度的回调。
+- 使用 DNS 时重定向到其他域名，带上旧的 Host，https 证书校验失败。
+- DNS 节点的地址无效、改用原地址时，仍然带上节点的 Host。
+- 使用 DNS 时，同一个 IP 上的不同域名用到对方的 Cookie。
+- 使用 DNS 时，同一个节点上的不同域名从系统的 URL 缓存读到对方的响应。
+- 下载任务刚创建就取消时，丢失断点。
+- 不同服务器的相同路径共用缓存。
+- 两个文件下载到同一目录时内容拼错。
+
+**DNS**
+
+- 没有域名的地址崩溃，映射互相指向时死循环。
+- `https://host@ip:port` 的端口被截断，Host 丢失非默认端口。
+- Host 是 IPv6 地址又带端口时，格式错误。
+- 映射的地址带 `?` 或 `#` 时，拼出的 URL 错误。
+- 映射经过多层时，一次失败被重复计算。
+- 晚到的旧映射覆盖新映射，传入的数组之后被修改时影响映射。
+
+**Protocol**
+
+- 一些格式异常的 URL（例如没有主机名）会让 Release 包崩溃。
+- delegate 没有实现可选的证书方法时崩溃。
+- 证书被拒绝后一直等待，证书回调调用两次。
+- 请求停止后才收到证书询问或重定向时，一直不结束。
+- 调试日志一直保存见过的线程。
+- 注销没有登记过的 scheme 时死锁。
+- `myapp` 和 `http://myapp/` 的登记互相冲突。
+- 重复开启对同一个 scheme 的 WebView 拦截后，关闭一次不起作用。
+- 多个 `HJURLProtocol` 子类同时使用时互相影响。
+- `Cache-Control` 的大小写不同时不起作用，POST 等请求的响应也会缓存。
+- 重定向带上旧的 Host；使用 DNS 时域名大小写不同，重定向后没有换回原来的域名。
+- PUT、PATCH 遇到 307、308 重定向时一直等到超时。
+- 上传时间超过 `timeoutInterval` 时，即使一直在发送也会超时失败。
+- 请求体的数据流没有数据时，同一个 session 的其他请求一起等待，取消和超时后数据流也不关闭。
+- 使用 DNS 时，同一个 IP 上的不同域名用到对方的 Cookie。
+- 使用 DNS 时，同一个节点上的不同域名从系统的 URL 缓存读到对方的响应。
+
+**Default**
+
+- 请求进行中重置 session，回调丢失或弄混，其他线程同时发请求时崩溃。
+- 内容很小的上传有时收不到进度（Request 等用到上传进度的模块也已修复）。
+- `constructingBodyWithBlock` 的内容没有发送。
+- Host 残留到后续请求。
+- 使用 DNS 时重定向到其他域名带上旧的 Host，节点的地址无效时也带上它的 Host。
+- 使用 DNS 时，同一个 IP 上的不同域名用到对方的 Cookie。
+- 使用 DNS 时，同一个节点上的不同域名从系统的 URL 缓存读到对方的响应。
+
+**Download**
+
+- 下载进行中重置 session，回调丢失或弄混。
+- session 失效后创建下载时没有回调，并一直占用缓存文件。
+- `shouldOverwrite` 为 `YES` 时，不能覆盖指向不存在文件的符号链接。
+- 误删目录，写入失败当作成功，多线程下载崩溃。
+- 使用 DNS 时重定向到其他域名带上旧的 Host，节点的地址无效时也带上它的 Host。
+- 使用 DNS 时，同一个 IP 上的不同域名用到对方的 Cookie。
+- 使用 DNS 时，同一个节点上的不同域名从系统的 URL 缓存读到对方的响应。
+
+**RetryRequest**
+
+- 优先级低于普通请求，设备忙时明显变慢。
+- 收不到上传进度。
+- 取消后泄漏或继续发送。
+- key 重复导致请求互相取消。
+- 自定义请求的方法写成小写（例如 `get`）时不重试。
+
+**Upload**
+
+- 优先级过低，设备忙时可能晚几秒才开始。
+- 文件不存在时崩溃，空文件不回调。
+- 进度重复累加，请求报告负数时进度错误。
+- 在 `taskProgress` 里等待其他线程读取 `config` 时死锁。
+- 多文件上传只返回最后一个文件的 `callbackInfo`。
+- 所有分片同时读进内存，计算分片的 MD5 时也整个读进内存。
+- 创建上传时文件正好被修改，会得到大小为 0 的分片。
+- 流式上传重发时内容错误。
+- `HJUploadInputStream` 出错后不关闭文件；正好读完就关闭时，没有得到分片的 MD5。
+- `fetchData:offset:` 超出范围时读到下一个分片的内容，出错时不关闭文件。
+- 多线程读取 `MD5` 时的数据竞争，可能崩溃。

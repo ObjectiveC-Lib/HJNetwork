@@ -7,3 +7,6 @@
 //
 
 #import <HJNetwork/HJNetwork.h>
+
+double HJNetworkVersionNumber = 3.0;
+const unsigned char HJNetworkVersionString[] = "@(#)PROGRAM:HJNetwork  PROJECT:HJNetwork-3.0.0\n";

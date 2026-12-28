@@ -16,6 +16,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 typedef void (^HJChainCallback)(HJChainRequest *chainRequest, HJCoreRequest *coreRequest);
 
+///  All delegate methods are called on the main queue.
 @protocol HJChainRequestDelegate <NSObject>
 @optional
 - (void)chainRequestFinished:(HJChainRequest *)chainRequest;
@@ -26,6 +27,9 @@ typedef void (^HJChainCallback)(HJChainRequest *chainRequest, HJCoreRequest *cor
 @interface HJChainRequest : NSObject
 
 @property (nonatomic,   weak, nullable) id<HJChainRequestDelegate> delegate;
+///  Thread-safe. Getter returns a copy and setter copies the array; use `addAccessory:` or assign this property to modify.
+///  `requestWillStart:` runs synchronously on the calling thread of `start`; `requestWillStop:` / `requestDidStop:` run
+///  synchronously on the calling thread of `stop`, or on the main queue when the chain finishes normally.
 @property (nonatomic, strong, nullable) NSMutableArray<id<HJRequestAccessory>> *requestAccessories;
 ///  The requests of the current run, or of the last one until new ones are added and started
 @property (nonatomic, copy, readonly) NSArray<HJCoreRequest *> *requestArray;
@@ -42,10 +46,12 @@ typedef void (^HJChainCallback)(HJChainRequest *chainRequest, HJCoreRequest *cor
 ///
 ///  Each request runs once. After the chain has ended, `start` runs the requests added since; without any it reports the
 ///  last result again. To repeat the requests, make a new chain.
+///  `requestWillStart:` runs synchronously on the calling thread; delegate callbacks run on the main queue.
 - (void)start;
-///  Removes the requests and cancels the current one. The accessories are told right away, if the chain was running. Then
-///  `chainRequestFailed:failedCoreRequest:` is called once, with `NSURLErrorCancelled` as `error` and the request the chain
-///  had reached; not if the chain is started again before. New requests can be added and started afterwards.
+///  Removes the requests and cancels the current one. The accessories are told synchronously on the calling thread, if the
+///  chain was running. Then `chainRequestFailed:failedCoreRequest:` is called once on the main queue, with
+///  `NSURLErrorCancelled` as `error` and the request the chain had reached; not if the chain is started again before.
+///  New requests can be added and started afterwards.
 - (void)stop;
 
 @end

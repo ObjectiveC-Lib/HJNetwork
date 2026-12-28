@@ -341,4 +341,11 @@ static atomic_int HJReleasedBatches;
     XCTAssertEqual(first.error.code, NSURLErrorCancelled);
 }
 
+/// [N-L16] Empty batch request must return NO from isDataFromCache.
+- (void)testEmptyBatchIsDataFromCacheReturnsNO {
+    HJBatchRequest *batch = [[HJBatchRequest alloc] initWithRequestArray:@[]];
+    XCTAssertNotNil(batch);
+    XCTAssertFalse([batch isDataFromCache]);
+}
+
 @end

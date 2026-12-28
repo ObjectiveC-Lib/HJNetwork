@@ -26,6 +26,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// reset, new requests use a new session, and the running ones still call their own blocks.
 ///
 /// The DNS applies to GET:, POST: and the other methods with a URL string, not to tasks created with an NSURLRequest.
+/// Requests with a node neither read nor write the URL cache of the system, see HJDNSNode.
 @interface HJHTTPSessionManager : AFHTTPSessionManager
 
 /// nil: the default config. The DNS settings of `config` are read for each request, the others only here.

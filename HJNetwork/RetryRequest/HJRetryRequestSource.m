@@ -21,12 +21,15 @@
 /// has to keep it, and all blocks are weak.
 @implementation HJRetryRequestSource {
     HJRetryRequestConfig *_config;
-    HJRetryPolicy *_retryPolicy;
     
     // Guards the ivars below. Never held while calling out.
     os_unfair_lock _lock;
     NSUInteger _run;            ///< Changes with each start, cancel and end: what belongs to an older one is ignored
     HJCoreRequest *_request;
+    HJRetryPolicy *_retryPolicy;
+    // Those of the current run. The properties belong to the next one as soon as the source is submitted again.
+    HJTaskProgressHandler _runProgress;
+    HJTaskCompletionHandler _runCompletion;
 }
 
 @synthesize taskKey = _taskKey, taskProgress = _taskProgress, taskCompletion = _taskCompletion;
@@ -39,9 +42,6 @@
         _status = HJRetryRequestStatusWaiting;
         _sourceId = NSUUID.UUID.UUIDString;
         _taskKey = _sourceId;
-        _retryPolicy = [HJRetryPolicy policyWithRetryEnable:_config.retryEnable
-                                                 retryCount:_config.retryCount
-                                              retryInterval:_config.retryInterval];
     }
     return self;
 }
@@ -50,13 +50,36 @@
 
 /// Ends the current run, and starts another one if the status is Processing. Returns the number of the new run.
 /// With `run`, only if that is still the current one; 0 if not.
-- (NSUInteger)changeStatus:(HJRetryRequestStatus)status ofRun:(NSUInteger)run request:(HJCoreRequest **)request {
+/// @param completion Gets the one of the run that has ended
+- (NSUInteger)changeStatus:(HJRetryRequestStatus)status
+                     ofRun:(NSUInteger)run
+                   request:(HJCoreRequest **)request
+                completion:(HJTaskCompletionHandler *)completion {
+    BOOL isStart = status == HJRetryRequestStatusProcessing;
+    HJTaskProgressHandler newProgress = isStart ? self.taskProgress : nil;
+    HJTaskCompletionHandler newCompletion = isStart ? self.taskCompletion : nil;
+    HJRetryPolicy *newPolicy = isStart ? [HJRetryPolicy policyWithRetryEnable:_config.retryEnable
+                                                                   retryCount:_config.retryCount
+                                                                retryInterval:_config.retryInterval] : nil;
+    // Released after the lock: the dealloc of a request is code of the app and can use the source
+    NS_VALID_UNTIL_END_OF_SCOPE HJCoreRequest *oldRequest = nil;
+    NS_VALID_UNTIL_END_OF_SCOPE HJTaskProgressHandler oldProgress = nil;
+    NS_VALID_UNTIL_END_OF_SCOPE HJTaskCompletionHandler oldCompletion = nil;
+    NS_VALID_UNTIL_END_OF_SCOPE HJRetryPolicy *oldPolicy = nil;
     os_unfair_lock_lock(&_lock);
     NSUInteger newRun = 0;
     if (run == 0 || run == _run) {
         newRun = ++_run;
-        if (request) *request = _request;
+        oldRequest = _request;
+        if (request) *request = oldRequest;
         _request = nil;
+        oldProgress = _runProgress;
+        oldCompletion = _runCompletion;
+        oldPolicy = _retryPolicy;
+        if (completion) *completion = oldCompletion;
+        _runProgress = newProgress;
+        _runCompletion = newCompletion;
+        _retryPolicy = newPolicy;
         self.status = status;
     }
     os_unfair_lock_unlock(&_lock);
@@ -83,9 +106,13 @@
         return;
     }
     
+    NS_VALID_UNTIL_END_OF_SCOPE HJCoreRequest *oldRequest = nil;
     os_unfair_lock_lock(&_lock);
     BOOL isCurrent = run == _run;
-    if (isCurrent) _request = request;
+    if (isCurrent) {
+        oldRequest = _request;
+        _request = request;
+    }
     os_unfair_lock_unlock(&_lock);
     if (!isCurrent) return;
     
@@ -110,8 +137,10 @@
         if (block) block(progress);
         
         typeof(self) self = weakSelf;
-        if (![self isCurrentRun:run]) return;
-        HJTaskProgressHandler taskProgress = self.taskProgress;
+        if (!self) return;
+        os_unfair_lock_lock(&self->_lock);
+        HJTaskProgressHandler taskProgress = run == self->_run ? self->_runProgress : nil;
+        os_unfair_lock_unlock(&self->_lock);
         if (taskProgress) taskProgress(progress);
     };
 }
@@ -126,21 +155,24 @@
         retry = shouldRetry(request, error);
     } else {
         // Use the serialized method, including requests built by buildCustomUrlRequest.
-        NSString *method = request.originalRequest.HTTPMethod;
+        NSString *method = request.originalRequest.HTTPMethod.uppercaseString;
         BOOL idempotent = method && [@[@"GET", @"HEAD", @"PUT", @"DELETE", @"OPTIONS", @"TRACE"] containsObject:method];
         retry = idempotent && [HJRetryPolicy isTemporaryError:error statusCode:request.response.statusCode];
     }
     if (retry) {
+        os_unfair_lock_lock(&_lock);
+        HJRetryPolicy *retryPolicy = run == _run ? _retryPolicy : nil;
+        os_unfair_lock_unlock(&_lock);
         __weak typeof(self) weakSelf = self;
-        if ([_retryPolicy scheduleRetry:^{ [weakSelf startRequestOfRun:run]; }]) return;
+        if ([retryPolicy scheduleRetry:^{ [weakSelf startRequestOfRun:run]; }]) return;
     }
     [self finishRun:run status:HJRetryRequestStatusFailure callbackInfo:request.responseObject error:error];
 }
 
 - (void)finishRun:(NSUInteger)run status:(HJRetryRequestStatus)status callbackInfo:(id)callbackInfo error:(NSError *)error {
-    if (![self changeStatus:status ofRun:run request:NULL]) return;
+    HJTaskCompletionHandler taskCompletion = nil;
+    if (![self changeStatus:status ofRun:run request:NULL completion:&taskCompletion]) return;
     
-    HJTaskCompletionHandler taskCompletion = self.taskCompletion;
     if (taskCompletion) taskCompletion(callbackInfo, error);
 }
 
@@ -151,13 +183,12 @@
 }
 
 - (void)startTask {
-    [_retryPolicy reset];
-    [self startRequestOfRun:[self changeStatus:HJRetryRequestStatusProcessing ofRun:0 request:NULL]];
+    [self startRequestOfRun:[self changeStatus:HJRetryRequestStatusProcessing ofRun:0 request:NULL completion:NULL]];
 }
 
 - (void)cancelTask {
     HJCoreRequest *request = nil;
-    [self changeStatus:HJRetryRequestStatusCancel ofRun:0 request:&request];
+    [self changeStatus:HJRetryRequestStatusCancel ofRun:0 request:&request completion:NULL];
     [request stop];
 }
 

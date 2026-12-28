@@ -9,7 +9,10 @@
 #import <HJNetwork/HJUpload.h>
 #import <HJTask/HJTask.h>
 #import <fcntl.h>
+#import <objc/runtime.h>
 #import <stdatomic.h>
+#import <sys/param.h>
+#import <unistd.h>
 #import "HJTestConcurrency.h"
 #import "HJTestServer.h"
 
@@ -173,7 +176,7 @@
 
 /// Before: the request waited for the timeout, because the stream was read already
 - (void)testStreamIsSentAgain {
-    NSMutableData *content = [NSMutableData dataWithLength:300 * 1024];
+    NSMutableData *content = [NSMutableData dataWithLength:HJTestLength(300 * 1024, 50000)];
     arc4random_buf(content.mutableBytes, content.length);
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     XCTAssertTrue([content writeToFile:path atomically:YES]);
@@ -362,6 +365,63 @@
     uint8_t buffer[10];
     XCTAssertEqual([stream read:buffer maxLength:10], 10);
     XCTAssertTrue(stream.hasBytesAvailable);
+}
+
+/// [M16] Reading exact fragment length then closing without extra 0-byte read must finalize knownMD5.
+- (void)testStreamExactReadThenClosePopulatesMD5 {
+    [self useFragments:60000];
+    HJUploadFileBlock *block = [[HJUploadFileBlock alloc] initWithFilePath:_path url:@"" config:_config];
+    HJUploadFileFragment *fragment = block.fragments[1];
+    NSData *expected = [_data subdataWithRange:NSMakeRange(60000, 40000)];
+    HJUploadInputStream *stream = [[HJUploadInputStream alloc] initWithFragment:fragment];
+    [stream open];
+    NSMutableData *buf = [NSMutableData dataWithLength:40000];
+    NSUInteger total = 0;
+    while (total < 40000) {
+        NSInteger n = [stream read:(uint8_t *)buf.mutableBytes + total maxLength:40000 - total];
+        XCTAssertGreaterThan(n, 0);
+        total += (NSUInteger)n;
+    }
+    // Close immediately without calling read: again for 0 bytes
+    [stream close];
+    // Closing a second time must not corrupt knownMD5
+    [stream close];
+    // Remove file so .MD5 can only come from knownMD5 populated by stream close
+    [NSFileManager.defaultManager removeItemAtPath:_path error:nil];
+    XCTAssertEqualObjects(fragment.MD5, HJNetworkMD5Data(expected));
+
+    // Partial read followed by close must NOT populate knownMD5
+    [self writeFile:100000];
+    HJUploadFileBlock *block2 = [[HJUploadFileBlock alloc] initWithFilePath:_path url:@"" config:_config];
+    HJUploadFileFragment *frag2 = block2.fragments[1];
+    HJUploadInputStream *partialStream = [[HJUploadInputStream alloc] initWithFragment:frag2];
+    [partialStream open];
+    uint8_t smallBuf[100];
+    XCTAssertEqual([partialStream read:smallBuf maxLength:sizeof(smallBuf)], 100);
+    [partialStream close];
+    [NSFileManager.defaultManager removeItemAtPath:_path error:nil];
+    XCTAssertNil(frag2.MD5);
+}
+
+/// [M17] fetchData:offset: must reject offset > size and clamp reads to fragment boundary; streaming MD5 handles >64 KiB fragments and truncated files.
+- (void)testFetchDataClampsAndRejectsOutOfBoundsOffset {
+    [self writeFile:250000];
+    [self useFragments:150000];
+    HJUploadFileBlock *block = [[HJUploadFileBlock alloc] initWithFilePath:_path url:@"" config:_config];
+    HJUploadFileFragment *first = block.fragments[0];
+    XCTAssertNil([first fetchData:10 offset:first.size + 1]);
+    NSData *tail = [first fetchData:50000 offset:140000];
+    XCTAssertEqual(tail.length, 10000U);
+    XCTAssertEqualObjects(tail, [_data subdataWithRange:NSMakeRange(140000, 10000)]);
+
+    // Multi-fragment streaming MD5 (> 64 KiB chunk size)
+    XCTAssertEqualObjects(first.MD5, HJNetworkMD5Data([_data subdataWithRange:NSMakeRange(0, 150000)]));
+    XCTAssertEqualObjects(block.fragments[1].MD5, HJNetworkMD5Data([_data subdataWithRange:NSMakeRange(150000, 100000)]));
+
+    // Truncated file returns nil for streaming MD5 on uncached fragment
+    HJUploadFileBlock *block2 = [[HJUploadFileBlock alloc] initWithFilePath:_path url:@"" config:_config];
+    [self writeFile:160000];
+    XCTAssertNil(block2.fragments[1].MD5);
 }
 
 /// A body is sent again from its beginning, for example after a redirect
@@ -893,6 +953,75 @@
     XCTAssertEqual(before.st_mtimespec.tv_nsec, after.st_mtimespec.tv_nsec);
     XCTAssertEqual(before.st_ino, after.st_ino);
     XCTAssertEqual([self run:source], HJUploadStatusFailure);
+}
+
+/// Helper: counts open file descriptors in this process whose resolved path matches `resolvedPath`.
+- (NSInteger)openDescriptorCountForResolvedPath:(NSString *)resolvedPath {
+    NSInteger count = 0;
+    int limit = MIN(getdtablesize(), 10240);
+    for (int fd = 0; fd < limit; fd++) {
+        char pathBuf[MAXPATHLEN];
+        if (fcntl(fd, F_GETPATH, pathBuf) == 0) {
+            if ([[NSString stringWithUTF8String:pathBuf] isEqualToString:resolvedPath]) {
+                count++;
+            }
+        }
+    }
+    return count;
+}
+
+/// [N-L18] failWithError: must close _file and release _rest immediately without waiting for close/dealloc.
+- (void)testInputStreamClosesFileImmediatelyOnFailure {
+    HJUploadFileBlock *block = [[HJUploadFileBlock alloc] initWithFilePath:_path url:@"" config:_config];
+    char real[PATH_MAX];    // like F_GETPATH; stringByResolvingSymlinksInPath removes the /private of a device
+    XCTAssertTrue(realpath(_path.fileSystemRepresentation, real));
+    NSString *resolved = @(real);
+    XCTAssertEqual([self openDescriptorCountForResolvedPath:resolved], 0);
+
+    HJUploadInputStream *stream = [[HJUploadInputStream alloc] initWithFragment:block.fragments[0]];
+    [stream open];
+    XCTAssertEqual(stream.streamStatus, NSStreamStatusOpen);
+    XCTAssertEqual([self openDescriptorCountForResolvedPath:resolved], 1);
+
+    // Truncate file after open so readPiece fails and calls failWithError:
+    XCTAssertEqual(truncate(_path.fileSystemRepresentation, 0), 0);
+    uint8_t buf[64];
+    XCTAssertEqual([stream read:buf maxLength:sizeof(buf)], -1);
+    XCTAssertEqual(stream.streamStatus, NSStreamStatusError);
+    XCTAssertNotNil(stream.streamError);
+    // File descriptor must already be closed BEFORE calling [stream close]
+    XCTAssertEqual([self openDescriptorCountForResolvedPath:resolved], 0);
+    [stream close];
+}
+
+/// [N-L19] TOCTOU between errorOfFile: and HJStampOfFile must fail with NSFileReadNoSuchFileError and zero fragments.
+- (void)testBlockFailsWhenFileDisappearsBetweenCheckAndStat {
+    NSString *toctouPath = [_path stringByAppendingString:@".toctou"];
+    XCTAssertTrue([_data writeToFile:toctouPath atomically:NO]);
+
+    // Subclass that removes the file right after errorOfFile: passes, simulating a TOCTOU race before stat().
+    Class subClass = NSClassFromString(@"HJTOCTOUUploadFileBlock");
+    if (!subClass) {
+        subClass = objc_allocateClassPair(HJUploadFileBlock.class, "HJTOCTOUUploadFileBlock", 0);
+        SEL sel = NSSelectorFromString(@"errorOfFile:");
+        Method superMethod = class_getInstanceMethod(HJUploadFileBlock.class, sel);
+        IMP superIMP = method_getImplementation(superMethod);
+        IMP overrideIMP = imp_implementationWithBlock(^NSError *(id selfObj, NSString *path) {
+            NSError *err = ((NSError *(*)(id, SEL, NSString *))superIMP)(selfObj, sel, path);
+            if (!err && path.length > 0) {
+                [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+            }
+            return err;
+        });
+        class_addMethod(subClass, sel, overrideIMP, method_getTypeEncoding(superMethod));
+        objc_registerClassPair(subClass);
+    }
+
+    HJUploadFileBlock *block = [[subClass alloc] initWithFilePath:toctouPath url:@"https://upload.test" config:_config];
+    XCTAssertEqual(block.status, HJUploadStatusFailure);
+    XCTAssertEqualObjects(block.error.domain, NSCocoaErrorDomain);
+    XCTAssertEqual(block.error.code, NSFileReadNoSuchFileError);
+    XCTAssertEqual(block.fragments.count, 0U);
 }
 
 @end

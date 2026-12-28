@@ -105,7 +105,10 @@ struct BatchExample: View {
 
     private func send(_ paths: [String]) {
         log.add("开始 \(paths.joined(separator: "、"))")
-        let batch = HJBatchRequest(request: paths.map { DemoRequest($0) })
+        guard let batch = HJBatchRequest(request: paths.map { DemoRequest($0) }) else {
+            log.add("创建批量请求失败")
+            return
+        }
         batch.startWithCompletionBlock(success: { batch in
             let codes = batch.requestArray.map { "\($0.responseStatusCode)" }
             log.add("全部成功：\(codes.joined(separator: "、"))")

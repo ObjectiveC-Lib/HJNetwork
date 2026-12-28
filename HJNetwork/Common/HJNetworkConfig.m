@@ -46,7 +46,7 @@
                                                                NSURLSessionTask * _Nonnull task,
                                                                NSURLAuthenticationChallenge * _Nonnull challenge,
                                                                void (^ _Nonnull completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential * _Nullable)) {
-            NSString *host = task.currentRequest.allHTTPHeaderFields[@"host"];
+            NSString *host = [task.currentRequest valueForHTTPHeaderField:@"Host"];
             if (!host || [HJCredentialChallenge isIPAddress:host]) {
                 host = task.currentRequest.URL.host;
             }

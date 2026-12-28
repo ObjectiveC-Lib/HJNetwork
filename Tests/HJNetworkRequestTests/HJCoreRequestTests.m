@@ -4,9 +4,11 @@
 //
 
 #import "HJTestRequest.h"
+#import <HJNetwork/HJNetwork.h>
 #import <HJNetwork/HJNetworkAgent.h>
 #import <HJNetwork/HJDownloadSessionManager.h>
 #import <errno.h>
+#import <string.h>
 #if __has_include(<AFNetworking/AFNetworking.h>)
 #import <AFNetworking/AFNetworking.h>
 #else
@@ -754,4 +756,25 @@
     XCTAssertTrue([self waitUntil:^{ return done; }]);
     [server stop];
 }
+
+/// [N-L12] clearCompletionBlock must also clear resumableDownloadProgressBlock.
+- (void)testClearCompletionBlockClearsResumableDownloadProgressBlock {
+    HJTestRequest *request = [self request:@"/ok"];
+    request.successCompletionBlock = ^(HJCoreRequest *r) {};
+    request.failureCompletionBlock = ^(HJCoreRequest *r) {};
+    request.uploadProgressBlock = ^(NSProgress *p) {};
+    request.resumableDownloadProgressBlock = ^(NSProgress *p) {};
+    [request clearCompletionBlock];
+    XCTAssertNil(request.successCompletionBlock);
+    XCTAssertNil(request.failureCompletionBlock);
+    XCTAssertNil(request.uploadProgressBlock);
+    XCTAssertNil(request.resumableDownloadProgressBlock);
+}
+
+/// [N-L2] Umbrella target must export HJNetworkVersionNumber and HJNetworkVersionString under SPM.
+- (void)testUmbrellaVersionSymbolsLinked {
+    XCTAssertEqual(HJNetworkVersionNumber, 3.0);
+    XCTAssertTrue(strstr((const char *)HJNetworkVersionString, "HJNetwork-3.0.0") != NULL);
+}
+
 @end

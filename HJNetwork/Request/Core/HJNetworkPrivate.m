@@ -13,6 +13,7 @@
 #endif
 #import "HJNetworkPrivate.h"
 #import <objc/message.h>
+#import <objc/runtime.h>
 #if __has_include(<HJNetwork/HJNetworkUtility.h>)
 #import <HJNetwork/HJNetworkUtility.h>
 #else
@@ -54,7 +55,7 @@
                     break;
                 }
             } else {
-                if ([value isKindOfClass:format] == NO && [value isKindOfClass:[NSNull class]] == NO) {
+                if (!object_isClass(format) || ([value isKindOfClass:format] == NO && [value isKindOfClass:[NSNull class]] == NO)) {
                     result = NO;
                     break;
                 }
@@ -74,7 +75,7 @@
             }
         }
         return YES;
-    } else if ([json isKindOfClass:jsonValidator]) {
+    } else if (object_isClass(jsonValidator) && [json isKindOfClass:jsonValidator]) {
         return YES;
     } else {
         return NO;
@@ -145,7 +146,7 @@
 
 
 void HJNotifyAccessories(NSArray<id<HJRequestAccessory>> *accessories, SEL selector, id request) {
-    for (id<HJRequestAccessory> accessory in [accessories copy]) {
+    for (id<HJRequestAccessory> accessory in accessories) {
         if ([accessory respondsToSelector:selector]) {
             ((void (*)(id, SEL, id))objc_msgSend)(accessory, selector, request);
         }

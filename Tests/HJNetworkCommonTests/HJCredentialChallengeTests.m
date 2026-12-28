@@ -16,6 +16,12 @@
 #import <HJNetwork/HJNetworkCommon.h>
 #import "HJTestServer.h"
 
+FOUNDATION_EXPORT id _Nullable HJNetworkAskChallengeHandler(HJURLSessionTaskAuthenticationChallengeBlock handler,
+                                                            NSURLSession *session,
+                                                            NSURLSessionTask *task,
+                                                            NSURLAuthenticationChallenge *challenge,
+                                                            void (^completionHandler)(NSURLSessionAuthChallengeDisposition disposition, NSURLCredential *_Nullable credential));
+
 /// Self-signed, its name is "ISRG Root X1" (the Let's Encrypt root), for self.hj.test
 static NSString *const kForgedCert = @"MIIBYDCCAQagAwIBAgIJAMxAwoQRFwDlMAoGCCqGSM49BAMCMBcxFTATBgNVBAMMDElTUkcgUm9vdCBYMTAeFw0yNjEyMTUwNzQzMTlaFw0yOTAyMjIwNzQzMTlaMBcxFTATBgNVBAMMDElTUkcgUm9vdCBYMTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABCEkTo3CXOG68n42m7FnA2Fnm352VvsqDPs1yqGXd6rtHNzmGKlYwzThi7yFrZfzuBHCtoUOA/YXGqv6PFmWprqjOzA5MAkGA1UdEwQCMAAwEwYDVR0lBAwwCgYIKwYBBQUHAwEwFwYDVR0RBBAwDoIMc2VsZi5oai50ZXN0MAoGCCqGSM49BAMCA0gAMEUCIBG879p4aVNg2AxgSQ8+IlaVMAHIDB2v8XwBtPBcJ514AiEAiXlwK1pIVX09ikP9y7AT5hDinlzlta0dSkkTBRcUbzs=";
 /// Self-signed, for self.hj.test
@@ -43,6 +49,20 @@ static NSString *const kProxyLeafCert = @"MIIBfjCCASOgAwIBAgIJANjauz8QWjpAMAoGCC
 @end
 
 @implementation HJTestTask
+@end
+
+@interface HJCaseSensitiveHeadersRequest : NSURLRequest
+@property (nonatomic, copy) NSDictionary<NSString *, NSString *> *caseSensitiveHeaders;
+@end
+
+@implementation HJCaseSensitiveHeadersRequest
+- (NSDictionary<NSString *, NSString *> *)allHTTPHeaderFields { return self.caseSensitiveHeaders; }
+- (NSString *)valueForHTTPHeaderField:(NSString *)field {
+    for (NSString *key in self.caseSensitiveHeaders) {
+        if ([key caseInsensitiveCompare:field] == NSOrderedSame) return self.caseSensitiveHeaders[key];
+    }
+    return nil;
+}
 @end
 
 @interface HJCredentialChallengeTests : XCTestCase
@@ -354,6 +374,42 @@ static NSString *HJFingerprint(NSString *base64) {
                                                         [self challengeWithHost:host chain:chain],
                                                         ^(NSURLSessionAuthChallengeDisposition disposition, NSURLCredential *credential) {
     }) != nil;
+}
+
+/// [H1] Default challenge handler must read Host header case-insensitively (e.g. @"Host").
+- (void)testDefaultChallengeHandlerReadsCaseInsensitiveHostHeader {
+    HJNetworkConfig *config = [HJNetworkConfig config];
+    config.trustedCertificateFingerprints = @[HJFingerprint(kPrivateCA)];
+    NSArray *chain = @[kLeafCert, kPrivateCA]; // valid for api.hj.test, NOT 203.0.113.1
+    HJCaseSensitiveHeadersRequest *request = [[HJCaseSensitiveHeadersRequest alloc] initWithURL:[NSURL URLWithString:@"https://203.0.113.1/v1"]];
+    request.caseSensitiveHeaders = @{ @"Host": @"api.hj.test" };
+    XCTAssertNil(request.allHTTPHeaderFields[@"host"]);
+    HJTestTask *task = [HJTestTask new];
+    task.currentRequest = request;
+    id credential = config.sessionAuthenticationChallengeHandler([NSURLSession sharedSession], (NSURLSessionTask *)task,
+                                                                 [self challengeWithHost:@"203.0.113.1" chain:chain],
+                                                                 ^(NSURLSessionAuthChallengeDisposition disposition, NSURLCredential *cred) {});
+    XCTAssertNotNil(credential);
+}
+
+/// [N-L10] Challenge handler returning @YES or @NO must be rejected (not matched against NSURLSessionAuthChallengeDisposition).
+- (void)testChallengeHandlerRejectsBooleanNumbers {
+    NSURLAuthenticationChallenge *challenge = [self challengeWithHost:@"api.hj.test" chain:@[kLeafCert, kPrivateCA]];
+    for (NSNumber *boolean in @[@YES, @NO]) {
+        id answer = HJNetworkAskChallengeHandler(^id(NSURLSession *session, NSURLSessionTask *task, NSURLAuthenticationChallenge *c,
+                                                     void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
+            return boolean;
+        }, NSURLSession.sharedSession, (NSURLSessionTask *)[HJTestTask new], challenge, ^(NSURLSessionAuthChallengeDisposition disposition, NSURLCredential *credential) {});
+        XCTAssertEqualObjects(answer, @(NSURLSessionAuthChallengeCancelAuthenticationChallenge), @"boolean %@", boolean);
+        XCTAssertTrue(CFGetTypeID((__bridge CFTypeRef)answer) != CFBooleanGetTypeID());
+    }
+
+    // Genuine integer disposition must still be accepted
+    id validAnswer = HJNetworkAskChallengeHandler(^id(NSURLSession *session, NSURLSessionTask *task, NSURLAuthenticationChallenge *c,
+                                                      void (^completionHandler)(NSURLSessionAuthChallengeDisposition, NSURLCredential *)) {
+        return @(NSURLSessionAuthChallengePerformDefaultHandling);
+    }, NSURLSession.sharedSession, (NSURLSessionTask *)[HJTestTask new], challenge, ^(NSURLSessionAuthChallengeDisposition disposition, NSURLCredential *credential) {});
+    XCTAssertEqualObjects(validAnswer, @(NSURLSessionAuthChallengePerformDefaultHandling));
 }
 
 @end

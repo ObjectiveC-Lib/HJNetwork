@@ -27,6 +27,7 @@
     unsigned long long _offset;     ///< Read from the file
     NSData *_rest;                  ///< Read from the file, but not asked for yet
     NSUInteger _restOffset;
+    BOOL _reachedEOF;               ///< Exact fragment bytes were delivered without error
 }
 @synthesize delegate;
 @synthesize streamStatus;
@@ -57,6 +58,7 @@
     _offset = 0;
     _rest = nil;
     _restOffset = 0;
+    _reachedEOF = NO;
     self.streamError = nil;
     CC_MD5_Init(&_MD5Context);
     
@@ -71,7 +73,10 @@
 }
 
 - (void)close {
-    if (self.streamStatus == NSStreamStatusAtEnd) {
+    if (self.streamStatus != NSStreamStatusClosed &&
+        self.streamStatus != NSStreamStatusError &&
+        !self.streamError &&
+        (self.streamStatus == NSStreamStatusAtEnd || _reachedEOF)) {
         NSString *md5 = HJUploadFinalMD5String(&_MD5Context);
         if (_fragment.cryptoEnable) {
             _fragment.knownCryptoMD5 = md5;
@@ -79,6 +84,7 @@
             _fragment.knownMD5 = md5;
         }
     }
+    _reachedEOF = NO;
     [_file closeAndReturnError:NULL];
     _file = nil;
     _rest = nil;
@@ -93,6 +99,7 @@
     return NO;
 }
 
+/// Consumed by polling (`hasBytesAvailable` / `read:maxLength:`); does not schedule a run-loop source or emit delegate events.
 - (void)scheduleInRunLoop:(NSRunLoop *)aRunLoop forMode:(NSString *)mode {
 }
 
@@ -119,7 +126,8 @@
         count += part;
     }
     if (count == 0 && length > 0) self.streamStatus = NSStreamStatusAtEnd;
-    CC_MD5_Update(&_MD5Context, buffer, (CC_LONG)count);
+    if (count > 0) CC_MD5_Update(&_MD5Context, buffer, (CC_LONG)count);
+    if (_offset >= _fragment.size && _restOffset >= _rest.length) _reachedEOF = YES;
     return (NSInteger)count;
 }
 
@@ -150,6 +158,11 @@
 }
 
 - (void)failWithError:(NSError *)error {
+    [_file closeAndReturnError:NULL];
+    _file = nil;
+    _rest = nil;
+    _restOffset = 0;
+    _reachedEOF = NO;
     self.streamError = error ?: [NSError errorWithDomain:NSCocoaErrorDomain
                                                     code:NSFileReadUnknownError
                                                 userInfo:@{ NSFilePathErrorKey: _block.absolutePath ?: @"" }];

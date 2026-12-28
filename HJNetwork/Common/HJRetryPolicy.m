@@ -7,7 +7,16 @@
 //
 
 #import "HJRetryPolicy.h"
+#import <math.h>
 #import <pthread/pthread.h>
+
+static const NSTimeInterval kHJMaxRetryInterval = 3600.0 * 24.0 * 365.0;
+
+static NSTimeInterval HJSanitizeRetryInterval(NSTimeInterval interval) {
+    if (isnan(interval) || interval <= 0) return 0;
+    if (!isfinite(interval) || interval > kHJMaxRetryInterval) return kHJMaxRetryInterval;
+    return interval;
+}
 
 @implementation HJRetryPolicy {
     pthread_mutex_t _lock;
@@ -32,7 +41,7 @@
         pthread_mutex_init(&_lock, NULL);
         _retryEnable = retryEnable;
         _retryCount = retryCount;
-        _retryInterval = MAX(retryInterval, 0);
+        _retryInterval = HJSanitizeRetryInterval(retryInterval);
         _remainingCount = retryCount;
     }
     return self;
@@ -110,8 +119,9 @@
     if (!can) return NO;
     
     dispatch_queue_t queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
-    if (_retryInterval > 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(_retryInterval * NSEC_PER_SEC)), queue, block);
+    NSTimeInterval interval = HJSanitizeRetryInterval(_retryInterval);
+    if (interval > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * (double)NSEC_PER_SEC)), queue, block);
     } else {
         dispatch_async(queue, block);
     }

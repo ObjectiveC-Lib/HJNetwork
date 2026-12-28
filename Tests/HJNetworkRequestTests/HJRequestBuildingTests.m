@@ -7,6 +7,8 @@
 
 #import "HJTestRequest.h"
 #import "HJTestConcurrency.h"
+#import "HJTestURLCache.h"
+#import <HJNetwork/HJNetworkLog.h>
 #import <HJNetwork/HJDNSNode.h>
 #import <HJNetwork/HJNetworkAccessory.h>
 #if __has_include(<AFNetworking/AFNetworking.h>)
@@ -505,6 +507,252 @@
     XCTAssertEqualObjects(_json.requests.lastObject.path, @"/custom");
     XCTAssertNotNil([NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:path] ?: [NSData data] options:0 error:nil]);
     [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+}
+
+/// [M12] Unusable DNS node with invalid URL must not inject node.host into Host header.
+- (void)testUnusableDNSNodeDoesNotInjectHostHeader {
+    HJBuiltRequest *request = [self built:@"node"];
+    request.dnsEnabled = YES;
+    HJDNSNode *node = [HJDNSNode new];
+    node.url = @"http://[";
+    node.host = @"spoofed.test";
+    _agent.config.dnsNodeBlock = ^HJDNSNode *(NSString *original) { return node; };
+    XCTAssertNil([self run:request]);
+    XCTAssertNotEqualObjects(_json.requests.lastObject.headers[@"host"], @"spoofed.test");
+}
+
+/// [H3] HTTPDNS IP rewrite in HJNetworkAgent must isolate cookies (including 3xx Set-Cookie) by logical domain.
+- (void)testHTTPDNSCookieIsolationAndRedirectSetCookie {
+    HJTestServer *cookieServer = [HJTestServer serverWithHandler:^HJTestServerResponse *(HJTestServerRequest *request) {
+        if ([request.path isEqualToString:@"/login"]) {
+            HJTestServerResponse *resp = [HJTestServerResponse status:302 body:nil];
+            resp.headers = @{ @"Location": @"/after", @"Set-Cookie": @"agentSid=alpha1; Path=/" };
+            return resp;
+        }
+        return [HJTestServerResponse JSON:@{ @"path": request.path, @"cookie": request.headers[@"cookie"] ?: @"" }];
+    }];
+    HJNetworkConfig *cfg = [HJNetworkConfig config];
+    cfg.sessionConfiguration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    NSString *base = cookieServer.baseUrl;
+    cfg.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+        NSURL *u = [NSURL URLWithString:url];
+        if (![u.host isEqualToString:@"alpha.test"] && ![u.host isEqualToString:@"beta.test"]) return nil;
+        HJDNSNode *node = [HJDNSNode new];
+        node.url = [url stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"http://%@", u.host] withString:base];
+        node.host = u.host;
+        return node;
+    };
+    HJNetworkAgent *agent = [HJNetworkAgent agentWithConfig:cfg];
+    _agent = agent;
+
+    HJBuiltRequest *(^makeReq)(NSString *) = ^HJBuiltRequest *(NSString *url) {
+        HJBuiltRequest *r = [HJBuiltRequest new];
+        r.networkAgent = agent;
+        r.url = url;
+        r.dnsEnabled = YES;
+        r.responseType = HJResponseSerializerTypeJSON;
+        return r;
+    };
+
+    HJBuiltRequest *login = makeReq(@"http://alpha.test/login");
+    XCTAssertNil([self run:login]);
+    XCTAssertEqualObjects(login.responseJSONObject[@"path"], @"/after");
+    XCTAssertTrue([login.responseJSONObject[@"cookie"] containsString:@"agentSid=alpha1"], @"relative redirect must carry 302 Set-Cookie for alpha.test");
+
+    HJBuiltRequest *beta = makeReq(@"http://beta.test/check");
+    XCTAssertNil([self run:beta]);
+    XCTAssertEqualObjects(beta.responseJSONObject[@"path"], @"/check");
+    XCTAssertFalse([beta.responseJSONObject[@"cookie"] containsString:@"agentSid=alpha1"], @"cookie leaked to beta.test");
+    XCTAssertEqual([cfg.sessionConfiguration.HTTPCookieStorage cookiesForURL:[NSURL URLWithString:base]].count, 0U);
+    [cookieServer stop];
+}
+
+/// [N-L13] Basic Auth must ignore authorizationHeaderFieldArray with < 2 items or non-NSString entries.
+- (void)testMalformedAuthorizationHeaderArrayIsIgnored {
+    for (NSArray *bad in @[@[], @[@"onlyUser"], @[@"user", @123], @[@123, @"pass"]]) {
+        HJBuiltRequest *request = [self built:@"auth"];
+        request.authorization = bad;
+        XCTAssertNil([self run:request], @"%@", bad);
+        XCTAssertNil(_json.requests.lastObject.headers[@"authorization"], @"bad auth array must not emit Authorization header: %@", bad);
+    }
+
+    HJBuiltRequest *good = [self built:@"auth"];
+    good.authorization = @[@"alice", @"secret"];
+    XCTAssertNil([self run:good]);
+    XCTAssertTrue([_json.requests.lastObject.headers[@"authorization"] hasPrefix:@"Basic "]);
+}
+
+/// [N-L15] validateJSON:withValidator: must verify object_isClass before calling isKindOfClass:.
+- (void)testJSONValidatorRejectsNonClassEntriesWithoutCrashing {
+    for (id badValidator in @[
+        @{ @"user": @{ @"name": @"NSString" } },
+        @{ @"user": @{ @"name": @{ @"deep": NSString.class } } },
+        @{ @"user": @{ @"age": @{ @"deep": NSString.class } } },
+        @"notAClass"
+    ]) {
+        HJBuiltRequest *request = [self built:@"validate"];
+        request.responseType = HJResponseSerializerTypeJSON;
+        request.validator = badValidator;
+        NSError *error = [self run:request];
+        XCTAssertNotNil(error, @"validator %@ must fail validation", badValidator);
+        XCTAssertEqualObjects(error.domain, HJRequestValidationErrorDomain);
+        XCTAssertEqual(error.code, HJRequestValidationErrorInvalidJSONFormat);
+    }
+}
+
+/// A Secure cookie must not go over http because the address was https before DNS. The rest is as without DNS.
+- (void)testCookiesFollowTheSchemeThatIsUsedWithDNS {
+    HJTestServer *server = [HJTestServer serverWithHandler:^(HJTestServerRequest *request) {
+        HJTestServerResponse *response = [HJTestServerResponse JSON:@{ @"cookie": request.headers[@"cookie"] ?: @"" }];
+        if ([request.path isEqualToString:@"/set"]) {
+            response.headers = @{ @"Content-Type": @"application/json", @"Set-Cookie": @"new=1; Path=/, newsafe=1; Path=/; Secure" };
+        }
+        return response;
+    }];
+    NSString *address = server.baseUrl, *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    NSMutableArray<NSSet *> *stored = [NSMutableArray array];
+    for (NSString *base in @[@"https://alpha.test", address]) {
+        HJNetworkConfig *config = [HJNetworkConfig config];
+        config.sessionConfiguration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+            if ([url hasPrefix:address]) return nil;
+            HJDNSNode *node = [HJDNSNode new];
+            node.url = [url stringByReplacingOccurrencesOfString:base withString:address];
+            node.host = [NSURL URLWithString:url].host;
+            return node;
+        };
+        _agent = [HJNetworkAgent agentWithConfig:config];
+        NSHTTPCookieStorage *jar = config.sessionConfiguration.HTTPCookieStorage;
+        NSURL *https = [NSURL URLWithString:[NSString stringWithFormat:@"https://%@/", [NSURL URLWithString:base].host]];
+        [jar setCookies:[NSHTTPCookie cookiesWithResponseHeaderFields:@{ @"Set-Cookie": @"safe=1; Path=/; Secure, plain=1; Path=/" } forURL:https]
+                 forURL:https mainDocumentURL:nil];
+        // A download has its own way to the session
+        for (NSString *name in @[@"/check", @"/check?file", @"/set"]) {
+            HJBuiltRequest *request = [HJBuiltRequest new];
+            request.url = [base stringByAppendingString:name];
+            request.dnsEnabled = YES;
+            if ([name hasSuffix:@"file"]) request.resumableDownloadPath = [folder stringByAppendingPathComponent:@"file"];
+            XCTAssertNil([self run:request]);
+            if ([name hasPrefix:@"/check"]) XCTAssertEqualObjects(server.requests.lastObject.headers[@"cookie"], @"plain=1", @"%@%@", base, name);
+        }
+        NSMutableSet *names = [NSMutableSet set];
+        for (NSHTTPCookie *cookie in jar.cookies) [names addObject:cookie.name];
+        [stored addObject:names];
+    }
+    XCTAssertEqualObjects(stored[0], stored[1]);
+    XCTAssertTrue([stored[0] containsObject:@"new"]);
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+    [server stop];
+}
+
+/// Before: b.test got what the URL cache had for a.test, as both have the same node
+- (void)testURLCacheKeepsDomainsApart {
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSString *kind in @[@"data", @"download"]) {
+        BOOL isDownload = [kind isEqualToString:@"download"];
+        HJNetworkConfig *config = [HJNetworkConfig config];
+        config.sessionConfiguration = HJTestCachingConfiguration();
+        config.useDNS = YES;
+        _agent = [HJNetworkAgent agentWithConfig:config];
+        NSArray *problems = HJTestURLCacheProblems(config.sessionConfiguration.URLCache, !isDownload, ^(NSString *baseUrl) {
+            config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+                NSURLComponents *components = [NSURLComponents componentsWithString:url];
+                if (![components.host hasSuffix:@".test"]) return nil;
+                HJDNSNode *node = [HJDNSNode new];
+                node.host = components.host;
+                node.url = [baseUrl stringByAppendingFormat:@"%@%@", components.path, components.query ? [@"?" stringByAppendingString:components.query] : @""];
+                return node;
+            };
+        }, ^NSDictionary *(NSString *url) {
+            HJBuiltRequest *request = [self built:url];
+            request.dnsEnabled = YES;
+            request.responseType = HJResponseSerializerTypeJSON;
+            if (isDownload) request.resumableDownloadPath = [folder stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+            NSError *error = [self run:request];
+            if (error) return @{ @"error": error.description };
+            if (!isDownload) return request.responseObject;
+            return [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:request.resumableDownloadPath] options:0 error:nil];
+        });
+        XCTAssertEqualObjects(problems, @[], @"%@", kind);
+    }
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+/// Before: the answers of a node were not stored, so nothing was found
+- (void)testURLCacheOfTheDomain {
+    HJNetworkConfig *config = [HJNetworkConfig config];
+    config.sessionConfiguration = HJTestCachingConfiguration();
+    config.useDNS = YES;
+    _agent = [HJNetworkAgent agentWithConfig:config];
+    NSArray *problems = HJTestURLCacheOfDomainProblems(^(NSString *baseUrl) {
+        config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+            NSURLComponents *components = [NSURLComponents componentsWithString:url];
+            if (![components.host hasSuffix:@".test"]) return nil;
+            HJDNSNode *node = [HJDNSNode new];
+            node.host = components.port ? [NSString stringWithFormat:@"%@:%@", components.host, components.port] : components.host;
+            node.url = [baseUrl stringByAppendingFormat:@"%@%@", components.path, components.query ? [@"?" stringByAppendingString:components.query] : @""];
+            return node;
+        };
+    }, ^NSDictionary *(NSString *url, NSURLRequestCachePolicy policy, NSDictionary *headers) {
+        HJBuiltRequest *request = [self built:url];
+        request.dnsEnabled = YES;
+        request.requestCachePolicy = policy;
+        request.header = headers;
+        request.responseType = HJResponseSerializerTypeJSON;
+        NSError *error = [self run:request];
+        return error ? @{ @"code": @(error.code) } : request.responseObject;
+    });
+    XCTAssertEqualObjects(problems, @[]);
+}
+
+/// Before: b.test got the answer of a.test, as http://a.test@ip/path and http://b.test@ip/path are sent to the same URL
+- (void)testURLCacheOfTheHostInTheURL {
+    HJNetworkConfig *config = [HJNetworkConfig config];
+    config.sessionConfiguration = HJTestCachingConfiguration();
+    config.useDNS = YES;
+    config.dnsNodeBlock = ^HJDNSNode *(NSString *url) {
+        NSString *host = nil;
+        HJDNSNode *node = [HJDNSNode new];
+        node.url = HJTestNodeOfHostInURL(url, &host);
+        node.host = host;
+        return node;
+    };
+    _agent = [HJNetworkAgent agentWithConfig:config];
+    NSArray *problems = HJTestURLCacheOfHostInURLProblems(config.sessionConfiguration.URLCache, nil, ^NSDictionary *(NSString *url, NSURLRequestCachePolicy policy, NSDictionary *headers) {
+        HJBuiltRequest *request = [self built:url];
+        request.dnsEnabled = YES;
+        request.requestCachePolicy = policy;
+        request.header = headers;
+        request.responseType = HJResponseSerializerTypeJSON;
+        NSError *error = [self run:request];
+        return error ? @{ @"code": @(error.code) } : request.responseObject;
+    });
+    XCTAssertEqualObjects(problems, @[]);
+}
+
+/// Before: the address was used although nothing can be sent to it, or the request failed
+- (void)testUnusableNode {
+    NSMutableArray *messages = [NSMutableArray array];
+    BOOL enabled = HJNetworkLog.enabled;
+    HJNetworkLog.enabled = YES;
+    HJNetworkLog.handler = ^(NSString *message) { @synchronized (messages) { [messages addObject:message]; } };
+    for (NSString *address in @[@"http://[", @"127.0.0.1", @"not a url", @"http://bad host/x", @"ftp://127.0.0.1/json", @"http:///json"]) {
+        HJBuiltRequest *request = [self built:@"/json"];
+        request.dnsEnabled = YES;
+        request.node = [HJDNSNode new];
+        request.node.url = address;
+        request.node.host = @"a.test";
+        XCTAssertNil([self run:request], @"%@", address);
+        XCTAssertNotEqualObjects(_json.requests.lastObject.headers[@"host"], @"a.test", @"%@", address);
+        @synchronized (messages) {
+            NSPredicate *isLogged = [NSPredicate predicateWithFormat:@"SELF CONTAINS %@ AND SELF CONTAINS 'DNS node'", address];
+            XCTAssertGreaterThan([messages filteredArrayUsingPredicate:isLogged].count, 0, @"%@", address);
+        }
+    }
+    HJNetworkLog.enabled = enabled;
+    HJNetworkLog.handler = nil;
 }
 
 @end

@@ -32,7 +32,7 @@ typedef void (^HJRetryRequestCompletionBlock)(HJRetryRequestStatus status, id _N
 
 /// 一次带重试的请求，由 HJRetryRequestManager 创建，也可以用自己的 HJTaskManager 运行（例如需要限制并发数或更换回调队列）。
 /// 自己的 HJTaskManager 默认优先级较低，设备忙时可能晚几秒才开始，用户在等结果时把 qualityOfService 设为 NSQualityOfServiceUserInitiated。
-/// 结束后可以再次运行，重试次数重新计算。
+/// 结束后可以再次运行，重试次数重新计算。每次运行使用 startTask 时的 taskProgress 和 taskCompletion，之后再设置只用于下一次运行。
 @interface HJRetryRequestSource : NSObject <HJTaskProtocol>
 /// identifier，也是默认的 taskKey，每个对象都不同
 @property (nonatomic, copy, readonly) NSString *sourceId;

@@ -30,11 +30,27 @@
 }
 @end
 
+/// Runs the block in its dealloc
+@interface HJUploadDeallocBlock : NSObject
+@property (nonatomic, copy) dispatch_block_t block;
++ (instancetype)blockWith:(dispatch_block_t)block;
+@end
+@implementation HJUploadDeallocBlock
++ (instancetype)blockWith:(dispatch_block_t)block {
+    HJUploadDeallocBlock *object = [self new];
+    object.block = block;
+    return object;
+}
+- (void)dealloc { if (_block) _block(); }
+@end
+
 /// Sends nothing: the test reports the progress and the result
 @interface HJUploadFakeRequest : HJCoreRequest
 /// With a lock: whoever sees YES also has to see the blocks that were set before
 @property (nonatomic, assign, readonly) BOOL isStarted;
 @property (nonatomic, assign) BOOL isStopped;
+@property (nonatomic, copy) dispatch_block_t onStop;   ///< Called once
+@property (nonatomic, strong) id owner;
 @end
 
 @implementation HJUploadFakeRequest {
@@ -42,7 +58,12 @@
 }
 - (void)start { @synchronized (self) { _isStarted = YES; } }
 - (BOOL)isStarted { @synchronized (self) { return _isStarted; } }
-- (void)stop { self.isStopped = YES; }
+- (void)stop {
+    self.isStopped = YES;
+    dispatch_block_t onStop = self.onStop;
+    self.onStop = nil;
+    if (onStop) onStop();
+}
 - (void)send:(int64_t)bytes of:(int64_t)total {
     NSProgress *progress = [NSProgress discreteProgressWithTotalUnitCount:total];
     progress.completedUnitCount = bytes;
@@ -254,8 +275,8 @@
 }
 
 - (void)testLargeFile {
-    [self writeFile:5000000];
-    [self useFragments:1000000];
+    [self writeFile:HJTestLength(5000000, 50000)];
+    [self useFragments:HJTestLength(1000000, 10000)];
     [self run];
     [self checkReceivedFragments:5];
     [self checkProgress];
@@ -419,7 +440,7 @@
 }
 
 - (void)testProgressWithRetry {
-    [self writeFile:3000000];
+    [self writeFile:HJTestLength(3000000, 50000)];
     _failures = 1;
     [self useRetries:3];
     [self run];
@@ -602,6 +623,152 @@
     }
     XCTAssertEqual(source.blocks[0].status, HJUploadStatusSuccess);
     XCTAssertEqual(source.blocks[1].status, HJUploadStatusSuccess);
+    [NSFileManager.defaultManager removeItemAtPath:other error:nil];
+}
+
+/// A source whose requests send nothing
+- (HJUploadFileSource *)sourceWithFakeRequests:(NSMutableArray<HJUploadFakeRequest *> *)requests {
+    HJUploadFileSource *source = [[HJUploadFileSource alloc] initWithFilePaths:@[_path] urls:nil config:_config];
+    source.request = ^HJCoreRequest *(HJUploadFileFragment *fragment) {
+        HJUploadFakeRequest *request = [HJUploadFakeRequest new];
+        @synchronized (requests) { [requests addObject:request]; }
+        return request;
+    };
+    return source;
+}
+
+- (void)waitForRequests:(NSUInteger)count in:(NSArray<HJUploadFakeRequest *> *)requests {
+    XCTAssertTrue([self waitUntil:^{ @synchronized (requests) { return (BOOL)(requests.count == count && requests.lastObject.isStarted); } }]);
+}
+
+/// The first run fails, and while it stops its other request it is cancelled and the source submitted again.
+/// Before: the late result of the first run ended the second one.
+- (void)testLateResultDoesNotEndTheNextRun {
+    [self useFragments:500];
+    NSMutableArray<HJUploadFakeRequest *> *requests = [NSMutableArray array];
+    HJUploadFileSource *source = [self sourceWithFakeRequests:requests];
+    HJTaskManager *manager = [HJTaskManager new];
+    manager.qualityOfService = NSQualityOfServiceUserInitiated;
+    __block int first = 0, second = 0;
+    HJTaskKey key = [manager runTask:source progress:nil completion:^(HJTaskKey key, HJTaskStage stage, id info, NSError *error) { first++; }];
+    [self waitForRequests:2 in:requests];
+    dispatch_semaphore_t isStopping = dispatch_semaphore_create(0), goOn = dispatch_semaphore_create(0);
+    requests[1].onStop = ^{
+        dispatch_semaphore_signal(isStopping);
+        dispatch_semaphore_wait(goOn, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
+    };
+    HJUploadFakeRequest *failing = requests[0];
+    XCTestExpectation *ended = [self expectationWithDescription:@"the first run has ended"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        failing.failureCompletionBlock(failing);
+        [ended fulfill];
+    });
+    XCTAssertEqual(dispatch_semaphore_wait(isStopping, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)), 0);
+    [manager cancelWithKey:key];
+    XCTAssertTrue([self waitUntil:^{ return (BOOL)(first == 1); }]);
+    [manager runTask:source progress:nil completion:^(HJTaskKey key, HJTaskStage stage, id info, NSError *error) {
+        XCTAssertNil(error);
+        second++;
+    }];
+    [self waitForRequests:4 in:requests];
+    dispatch_semaphore_signal(goOn);
+    [self waitForExpectations:@[ended] timeout:30];
+    [self waitFor:0.3];
+    XCTAssertEqual(first, 1);
+    XCTAssertEqual(second, 0, @"nothing of the second run has a result yet");
+    // Nor are the results of the source those of the first run
+    XCTAssertEqual(source.status, HJUploadStatusProcessing);
+    XCTAssertNil(source.error);
+    XCTAssertNil(source.blocks[0].error);
+    
+    for (HJUploadFakeRequest *request in [requests subarrayWithRange:NSMakeRange(2, 2)]) request.successCompletionBlock(request);
+    XCTAssertTrue([self waitUntil:^{ return (BOOL)(second == 1); }]);
+    XCTAssertEqual(source.status, HJUploadStatusSuccess);
+    [self waitFor:0.1];
+    XCTAssertEqual(first + second, 2);
+}
+
+/// As above, but the source is started again directly, without cancelling it. Before: the results of the fragments were read after
+/// the new run had cleared them, and the first one was reported without its error.
+- (void)testFailedRunKeepsItsErrorWhenTheNextOneStarts {
+    [self useFragments:500];
+    NSMutableArray<HJUploadFakeRequest *> *requests = [NSMutableArray array];
+    HJUploadFileSource *source = [self sourceWithFakeRequests:requests];
+    __block NSError *reported = nil;
+    __block int completions = 0;
+    XCTestExpectation *ended = [self expectationWithDescription:@"the first run has ended"];
+    source.taskCompletion = ^(id info, NSError *error) {
+        reported = error;
+        completions++;
+        [ended fulfill];
+    };
+    [source startTask];
+    [self waitForRequests:2 in:requests];
+    // On the thread that ends the first run, after its end
+    requests[1].onStop = ^{
+        source.taskCompletion = nil;
+        [source startTask];
+        // Not waitForRequests:, that runs the main run loop
+        for (int i = 0; i < 3000; i++) {
+            @synchronized (requests) { if (requests.count == 4 && requests.lastObject.isStarted) return; }
+            usleep(10000);
+        }
+    };
+    HJUploadFakeRequest *failing = requests[0];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ failing.failureCompletionBlock(failing); });
+    [self waitForExpectations:@[ended] timeout:60];
+    XCTAssertEqual(completions, 1);
+    XCTAssertNotNil(reported);
+    XCTAssertEqual(source.status, HJUploadStatusProcessing);
+    XCTAssertNil(source.error);
+    [source cancelTask];
+}
+
+/// HJTaskManager sets the properties for the next run before it starts that. Before: the current run used them.
+- (void)testRunKeepsItsHandlers {
+    NSMutableArray<HJUploadFakeRequest *> *requests = [NSMutableArray array];
+    NSMutableArray<NSString *> *events = [NSMutableArray array];
+    HJUploadFileSource *source = [self sourceWithFakeRequests:requests];
+    NSArray *(^seen)(void) = ^{ @synchronized (events) { return [events copy]; } };
+    void (^useHandlers)(NSString *) = ^(NSString *name) {
+        void (^add)(NSString *) = ^(NSString *event) { @synchronized (events) { [events addObject:[name stringByAppendingString:event]]; } };
+        source.taskProgress = ^(NSProgress *progress) { add(progress.completedUnitCount < 1000 ? @" progress" : @" end"); };
+        source.taskCompletion = ^(id info, NSError *error) { add(@" completion"); };
+    };
+    useHandlers(@"first");
+    [source startTask];
+    [self waitForRequests:1 in:requests];
+    useHandlers(@"second");
+    [requests[0] send:500 of:1000];
+    requests[0].successCompletionBlock(requests[0]);
+    XCTAssertTrue([self waitUntil:^{ return (BOOL)([seen().lastObject hasSuffix:@"completion"]); }]);
+    XCTAssertEqualObjects(seen(), (@[@"first progress", @"first end", @"first completion"]));
+}
+
+/// [M18] Multi-file upload must preserve callbackInfo from all files, not discard earlier ones.
+- (void)testMultiFileUploadPreservesAllCallbackInfo {
+    NSString *other = [_path stringByAppendingString:@"-multi2"];
+    [_data writeToFile:other atomically:NO];
+    [self useFragments:600];
+    HJUploadFileSource *source = [[HJUploadFileSource alloc] initWithFilePaths:@[_path, other] urls:@[@"u1", @"u2"] config:_config];
+    source.request = ^HJCoreRequest *(HJUploadFileFragment *fragment) { return [self requestFor:fragment]; };
+    HJTaskManager *manager = [HJTaskManager new];
+    manager.qualityOfService = NSQualityOfServiceUserInitiated;
+    __block id receivedInfo = nil;
+    XCTestExpectation *done = [self expectationWithDescription:@"multi-file upload"];
+    [manager runTask:source progress:nil completion:^(HJTaskKey key, HJTaskStage stage, id info, NSError *error) {
+        receivedInfo = info;
+        [done fulfill];
+    }];
+    [self waitForExpectations:@[done] timeout:15];
+    XCTAssertEqual(source.status, HJUploadStatusSuccess);
+    XCTAssertTrue([receivedInfo isKindOfClass:[NSDictionary class]]);
+    XCTAssertEqual([(NSDictionary *)receivedInfo count], 4U, @"must include all 4 fragments across both files");
+    for (HJUploadFileBlock *block in source.blocks) {
+        for (HJUploadFileFragment *frag in block.fragments) {
+            XCTAssertNotNil(receivedInfo[frag.fragmentId]);
+        }
+    }
     [NSFileManager.defaultManager removeItemAtPath:other error:nil];
 }
 
@@ -915,6 +1082,113 @@
         }
     }
     XCTAssertEqual(keys.count, 2000);
+}
+
+/// [H11] Synchronously reading source.config from another queue inside taskProgress must not deadlock.
+- (void)testTaskProgressReadingConfigDoesNotDeadlock {
+    HJUploadFileSource *source = [[HJUploadFileSource alloc] initWithFilePaths:@[_path] urls:@[@"u1"] config:_config];
+    NSObject *lock = [NSObject new];
+    __block HJUploadFakeRequest *fake = nil;
+    source.request = ^HJCoreRequest *(HJUploadFileFragment *fragment) {
+        HJUploadFakeRequest *req = [HJUploadFakeRequest new];
+        @synchronized (lock) { fake = req; }
+        return req;
+    };
+    XCTestExpectation *progressed = [self expectationWithDescription:@"progress without deadlock"];
+    __weak HJUploadFileSource *weakSource = source;
+    source.taskProgress = ^(NSProgress *progress) {
+        // Not dispatch_sync, which runs the block on this thread, where a recursive lock lets it pass
+        dispatch_semaphore_t read = dispatch_semaphore_create(0);
+        [NSThread detachNewThreadWithBlock:^{
+            XCTAssertNotNil(weakSource.config);
+            dispatch_semaphore_signal(read);
+        }];
+        XCTAssertEqual(dispatch_semaphore_wait(read, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), 0);
+        [progressed fulfill];
+    };
+    [source startTask];
+    __block HJUploadFakeRequest *startedFake = nil;
+    XCTAssertTrue([self waitUntil:^{
+        @synchronized (lock) {
+            if (fake && fake.isStarted) {
+                startedFake = fake;
+                return YES;
+            }
+            return NO;
+        }
+    }]);
+    [startedFake send:500 of:1000];
+    [self waitForExpectations:@[progressed] timeout:10];
+    [source cancelTask];
+}
+
+/// [N-L20] Negative progress.completedUnitCount must be clamped to 0 so it cannot corrupt aggregate progress.
+- (void)testNegativeProgressCompletedUnitCountIsClamped {
+    [self useFragments:500];
+    NSArray<HJUploadFakeRequest *> *requests = [self startFakes];
+    XCTAssertEqual(requests.count, 2U);
+
+    [requests[0] send:100 of:200];
+    [self waitFor:0.02];
+    XCTAssertEqualObjects(_progress.lastObject, @250);
+
+    // Negative completedUnitCount on fragment 1 must clamp to 0, not subtract 500
+    [requests[1] send:-200 of:200];
+    [requests[1] send:-100 of:0];
+    [self waitFor:0.02];
+
+    // Fragment 0 reaches 500 -> aggregate must advance from 250 to 500
+    [requests[0] send:200 of:200];
+    [self waitFor:0.02];
+    XCTAssertEqualObjects(_progress.lastObject, @500);
+
+    for (HJUploadFakeRequest *request in requests) request.successCompletionBlock(request);
+    [self waitForCompletion];
+    XCTAssertEqual(_result, HJUploadStatusSuccess);
+}
+
+/// Before: released with the lock, and the app crashed when its dealloc used the upload
+- (void)testDeallocOfWhatALaterRunReplaces {
+    for (NSString *key in @[@"source.error", @"source.callbackInfo", @"fragment.error", @"fragment.callbackInfo", @"request"]) {
+        HJUploadFileSource *source = [[HJUploadFileSource alloc] initWithFilePaths:@[_path] urls:@[@"u1"] config:_config];
+        __weak HJUploadFileSource *weakSource = source;
+        __block atomic_int deallocs = 0;
+        HJUploadDeallocBlock *(^makeOwner)(void) = ^{
+            return [HJUploadDeallocBlock blockWith:^{
+                atomic_fetch_add(&deallocs, 1);
+                [weakSource cancelTask];
+            }];
+        };
+        BOOL isRequest = [key isEqualToString:@"request"];
+        // Only the source keeps the request
+        __block __weak HJUploadFakeRequest *sent = nil;
+        source.request = ^HJCoreRequest *(HJUploadFileFragment *fragment) {
+            HJUploadFakeRequest *request = [HJUploadFakeRequest new];
+            if (isRequest) request.owner = makeOwner();
+            sent = request;
+            return request;
+        };
+        @autoreleasepool {
+            HJUploadFileBasic *holder = [key hasPrefix:@"source"] ? source : source.blocks[0].fragments[0];
+            if ([key hasSuffix:@"error"]) {
+                holder.error = [NSError errorWithDomain:@"app" code:1 userInfo:@{ @"owner": makeOwner() }];
+            } else if (!isRequest) {
+                holder.callbackInfo = makeOwner();
+            }
+        }
+        // The getters can put the old objects into the pool
+        @autoreleasepool {
+            [source startTask];
+        }
+        if (isRequest) {
+            XCTAssertTrue([self waitUntil:^{ return sent.isStarted; }]);
+            @autoreleasepool {
+                [source startTask];
+            }
+        }
+        XCTAssertTrue([self waitUntil:^{ return (BOOL)(atomic_load(&deallocs) > 0); }], @"%@", key);
+        [source cancelTask];
+    }
 }
 
 @end

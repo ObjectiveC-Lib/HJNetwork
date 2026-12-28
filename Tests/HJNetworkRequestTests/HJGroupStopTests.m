@@ -5,8 +5,146 @@
 //  Batches and chains that are stopped or started again, and accessories of requests that are used again
 //
 
+#import <stdatomic.h>
 #import "HJTestRequest.h"
 #import <HJNetwork/HJNetworkAccessory.h>
+
+/// Where two threads wait for each other, but not forever: one of them can be kept out by a lock
+@interface HJTestMeeting : NSObject
+- (void)arrive;
+@end
+
+@implementation HJTestMeeting {
+    dispatch_semaphore_t _second;
+    atomic_int _count;
+}
+- (instancetype)init {
+    self = [super init];
+    if (self) _second = dispatch_semaphore_create(0);
+    return self;
+}
+- (void)arrive {
+    int number = atomic_fetch_add(&_count, 1);
+    if (number == 0) dispatch_semaphore_wait(_second, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+    else if (number == 1) dispatch_semaphore_signal(_second);
+}
+@end
+
+/// Not public
+@interface HJBatchRequest (HJTest)
+@property (atomic, strong) id run;
+@end
+@interface HJChainRequest (HJTest)
+@property (atomic, strong) id run;
+@end
+
+/// The two threads meet after they have read `run`
+@interface HJRacingBatch : HJBatchRequest
+@property (atomic, strong) HJTestMeeting *meeting;
+@property (atomic, readonly) int runs;
+@end
+@implementation HJRacingBatch {
+    atomic_int _runs;
+}
+- (id)run {
+    id run = [super run];
+    [self.meeting arrive];
+    return run;
+}
+- (void)setRun:(id)run {
+    if (run) atomic_fetch_add(&_runs, 1);
+    [super setRun:run];
+}
+- (int)runs { return atomic_load(&_runs); }
+@end
+
+@interface HJRacingChain : HJChainRequest
+@property (atomic, strong) HJTestMeeting *meeting;
+@property (atomic, readonly) int runs;
+@end
+@implementation HJRacingChain {
+    atomic_int _runs;
+}
+- (id)run {
+    id run = [super run];
+    [self.meeting arrive];
+    return run;
+}
+- (void)setRun:(id)run {
+    if (run) atomic_fetch_add(&_runs, 1);
+    [super setRun:run];
+}
+- (int)runs { return atomic_load(&_runs); }
+@end
+
+/// Like a page that stops its requests in its dealloc
+@interface HJTestOwner : NSObject
+@property (nonatomic, copy) dispatch_block_t onDealloc;
++ (instancetype)ownerWithBlock:(dispatch_block_t)onDealloc;
+@end
+@implementation HJTestOwner
++ (instancetype)ownerWithBlock:(dispatch_block_t)onDealloc {
+    HJTestOwner *owner = [self new];
+    owner.onDealloc = onDealloc;
+    return owner;
+}
+- (void)dealloc { if (_onDealloc) _onDealloc(); }
+@end
+
+@interface HJOwningRequest : HJTestRequest
+@property (nonatomic, strong) HJTestOwner *owner;
+@end
+@implementation HJOwningRequest
+@end
+
+typedef NS_ENUM(NSInteger, HJOverriddenStart) { HJOverriddenStartNow, HJOverriddenStartLater, HJOverriddenStartNever, HJOverriddenStartAfterStop };
+
+@interface HJOverridingBatch : HJBatchRequest
+@property (nonatomic) HJOverriddenStart kind;
+@property (nonatomic) int starts;
+@property (nonatomic) BOOL sawBlock;
+@property (nonatomic) BOOL sawLoadMore;
+@end
+@implementation HJOverridingBatch
+- (void)start {
+    self.starts++;
+    self.sawBlock = self.successCompletionBlock != nil;
+    self.sawLoadMore = self.isLoadMore;
+    switch (self.kind) {
+        case HJOverriddenStartNow: [super start]; break;
+        case HJOverriddenStartLater: { dispatch_async(dispatch_get_main_queue(), ^{ [super start]; }); break; }
+        case HJOverriddenStartNever: break;
+        case HJOverriddenStartAfterStop: [self stop]; [super start]; break;
+    }
+}
+@end
+
+/// Stops itself while the agent asks for the address
+@interface HJStoppingRequest : HJTestRequest
+@property (nonatomic) BOOL stopsWhenAsked;
+@end
+@implementation HJStoppingRequest
+- (NSString *)requestUrl {
+    if (self.stopsWhenAsked) {
+        self.stopsWhenAsked = NO;
+        [self stop];
+    }
+    return [super requestUrl];
+}
+@end
+
+/// Starts the request again just before one of its runs is cancelled here
+@interface HJRestartingAgent : HJNetworkAgent
+@property (nonatomic, copy) dispatch_block_t beforeCancel;
+@end
+@implementation HJRestartingAgent
+- (void)cancelRequest:(HJCoreRequest *)request {
+    dispatch_block_t block = self.beforeCancel;
+    self.beforeCancel = nil;
+    if (block) block();
+    [super cancelRequest:request];
+}
+@end
 
 @interface HJGroupStopTests : HJRequestTestCase
 @end
@@ -356,7 +494,7 @@ static NSArray *HJStopped(void) { return @[@"willStart", @"willStop", @"didStop"
     UIView *view = [UIView new];
     for (id request in @[[self request:@"/ok"], [self batch:@[]], [self chain:@[]]]) {
         HJCoreRequest *any = request;
-        [any.requestAccessories removeAllObjects];
+        any.requestAccessories = nil;
         XCTAssertNil(any.animatingView);
         XCTAssertNil(any.animatingText);
         any.animatingView = nil;
@@ -562,6 +700,379 @@ static NSArray *HJStopped(void) { return @[@"willStart", @"willStop", @"didStop"
     XCTAssertTrue([self waitUntil:^{ return isDone; }]);
     [self waitFor:0.3];
     XCTAssertEqual(ends, 1);
+}
+
+/// [M14] Calling startWithCompletionBlockWithSuccess:failure:loadMore: while running must not overwrite state.
+- (void)testBatchStartWhileRunningDoesNotOverwriteState {
+    HJBatchRequest *batch = [[HJBatchRequest alloc] initWithRequestArray:@[[self request:@"/slow"]]];
+    __block int firstCalls = 0, secondCalls = 0;
+    [batch startWithCompletionBlockWithSuccess:^(HJBatchRequest *b) { firstCalls++; }
+                                       failure:^(HJBatchRequest *b) { XCTFail(); }
+                                      loadMore:YES];
+    // Duplicate start while running should be ignored without mutating loadMore or completion block
+    [batch startWithCompletionBlockWithSuccess:^(HJBatchRequest *b) { secondCalls++; }
+                                       failure:^(HJBatchRequest *b) { XCTFail(); }
+                                      loadMore:NO];
+    XCTAssertTrue(batch.isLoadMore);
+    XCTAssertTrue([self waitUntil:^{ return (BOOL)(firstCalls == 1 || secondCalls == 1); }]);
+    [self waitFor:0.1];
+    XCTAssertEqual(firstCalls, 1);
+    XCTAssertEqual(secondCalls, 0);
+}
+
+/// [M15] Restarting a batch inside delegate must still give old run's snapshot to old completion block.
+- (void)testBatchDelegateRestartPreservesOldSnapshotForCompletion {
+    HJBatchRequest *batch = [[HJBatchRequest alloc] initWithRequestArray:@[[self request:@"/fail"]]];
+    __block BOOL restarted = NO;
+    __block NSError *oldCompletionError = nil;
+    __block HJBaseRequest *oldCompletionFailed = nil;
+    __block int newCalls = 0;
+    HJTestObserver *delegateObserver = [HJTestObserver new];
+    delegateObserver.onEvent = ^(NSString *event) {
+        if ([event isEqualToString:@"failed"] && !restarted) {
+            restarted = YES;
+            [batch startWithCompletionBlockWithSuccess:nil failure:^(HJBatchRequest *b) { newCalls++; }];
+        }
+    };
+    batch.delegate = delegateObserver;
+    [batch startWithCompletionBlockWithSuccess:nil failure:^(HJBatchRequest *b) {
+        oldCompletionError = b.error;
+        oldCompletionFailed = b.failedRequest;
+    }];
+    XCTAssertTrue([self waitUntil:^{ return (BOOL)(newCalls == 1); }]);
+    XCTAssertNotNil(oldCompletionError, @"old completion block must see old error after delegate restart");
+    XCTAssertNotNil(oldCompletionFailed, @"old completion block must see old failedRequest after delegate restart");
+}
+
+/// [H10] Concurrent reads/writes/adds/starts/stops on requestAccessories must be thread-safe.
+- (void)testConcurrentRequestAccessoriesAccess {
+    HJTestRequest *request = [self request:@"/ok"];
+    HJBatchRequest *batch = [[HJBatchRequest alloc] initWithRequestArray:@[[self request:@"/ok"]]];
+    HJChainRequest *chain = [HJChainRequest new];
+    HJTestConcurrently(400, ^(size_t i) {
+        @autoreleasepool {
+            HJRequestEventAccessory *obs = [HJRequestEventAccessory new];
+            switch (i % 6) {
+                case 0:
+                    [request addAccessory:obs];
+                    [batch addAccessory:obs];
+                    [chain addAccessory:obs];
+                    break;
+                case 1:
+                    (void)request.requestAccessories.count;
+                    (void)batch.requestAccessories.count;
+                    (void)chain.requestAccessories.count;
+                    break;
+                case 2:
+                    request.requestAccessories = [NSMutableArray arrayWithObject:obs];
+                    batch.requestAccessories = [NSMutableArray arrayWithObject:obs];
+                    chain.requestAccessories = [NSMutableArray arrayWithObject:obs];
+                    break;
+                case 3:
+                    [request startWithWillStart:nil willStop:nil success:nil failure:nil didStop:nil];
+                    break;
+                case 4:
+                    [request stop];
+                    break;
+                default:
+                    request.requestAccessories = nil;
+                    batch.requestAccessories = nil;
+                    chain.requestAccessories = nil;
+                    break;
+            }
+        }
+    });
+    [request stop];
+    [batch stop];
+    [chain stop];
+}
+
+/// [H8][H9] Concurrent start, startWithoutCache, and stop must not race or cancel a newer run.
+- (void)testConcurrentStartStartWithoutCacheAndStop {
+    HJTestRequest *request = [self request:@"/ok"];
+    request.cacheTime = 60;
+    HJTestConcurrently(200, ^(size_t i) {
+        if (i % 3 == 0) [request start];
+        else if (i % 3 == 1) [request startWithoutCache];
+        else [request stop];
+    });
+    __block BOOL finished = NO;
+    [request startWithCompletionBlockWithSuccess:^(HJCoreRequest *r) { finished = YES; }
+                                         failure:^(HJCoreRequest *r) { finished = YES; }];
+    XCTAssertTrue([self waitUntil:^{ return finished; }]);
+}
+
+/// [M13] Two threads that start at the same time both see that nothing runs, unless looking and starting is one step.
+- (void)testConcurrentBatchAndChainStart {
+    HJRacingBatch *batch = [[HJRacingBatch alloc] initWithRequestArray:@[[self request:@"/ok"]]];
+    HJRacingChain *chain = [HJRacingChain new];
+    [chain addRequest:[self request:@"/ok"] callback:nil];
+    for (HJBatchRequest *group in @[batch, (id)chain]) {
+        HJTestObserver *observer = [HJTestObserver new];
+        group.delegate = observer;
+        batch.meeting = chain.meeting = [HJTestMeeting new];
+        dispatch_group_t threads = dispatch_group_create();
+        for (int i = 0; i < 2; i++) {
+            dispatch_group_enter(threads);
+            [NSThread detachNewThreadWithBlock:^{
+                [group start];
+                dispatch_group_leave(threads);
+            }];
+        }
+        XCTAssertEqual(dispatch_group_wait(threads, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)), 0);
+        batch.meeting = chain.meeting = nil;
+        XCTAssertTrue([self waitUntil:^{ return [observer.events containsObject:@"finished"]; }]);
+        XCTAssertEqual(group == batch ? batch.runs : chain.runs, 1, @"%@", group);
+    }
+}
+
+/// [M15] HJChainRequest stop must use scoped cancellation so restarting with the same request in requestWillStop: is not killed.
+- (void)testChainStopDoesNotKillSameRequestRestartedInWillStop {
+    HJTestRequest *sharedReq = [self request:@"/slow"];
+    HJChainRequest *chain = [HJChainRequest new];
+    HJTestObserver *delegateObs = [HJTestObserver new];
+    HJTestObserver *accObs = [HJTestObserver new];
+    chain.delegate = delegateObs;
+    [chain addAccessory:accObs];
+    [chain addRequest:sharedReq callback:nil];
+
+    __block BOOL restarted = NO;
+    __weak HJChainRequest *weakChain = chain;
+    accObs.onEvent = ^(NSString *event) {
+        if ([event isEqualToString:@"willStop"] && !restarted) {
+            restarted = YES;
+            [weakChain addRequest:sharedReq callback:nil];
+            [weakChain start];
+        }
+    };
+    [chain start];
+    [chain stop];
+    XCTAssertTrue([self waitUntil:^{ return (BOOL)([delegateObs.events containsObject:@"finished"]); }], @"restarted chain with same request must finish, not be cancelled: %@", delegateObs.events);
+    XCTAssertFalse([delegateObs.events containsObject:@"failed"]);
+}
+
+/// [H9] A run that was stopped before the agent has recorded it ends alone, not the one that was started after it.
+- (void)testStoppedRunDoesNotCancelTheNextOne {
+    HJRestartingAgent *agent = [HJRestartingAgent agentWithConfig:[HJNetworkConfig config]];
+    HJStoppingRequest *request = [HJStoppingRequest requestWithUrl:[self.server.baseUrl stringByAppendingString:@"/ok"]];
+    request.networkAgent = agent;
+    request.stopsWhenAsked = YES;
+    NSMutableArray *events = [NSMutableArray array];
+    __weak HJStoppingRequest *weakRequest = request;
+    __block int restarts = 0;
+    dispatch_block_t startAgain = ^{
+        restarts++;
+        [weakRequest startWithCompletionBlockWithSuccess:^(HJCoreRequest *r) { [events addObject:@"new"]; }
+                                                 failure:^(HJCoreRequest *r) { [events addObject:@"cancelled"]; }];
+    };
+    agent.beforeCancel = startAgain;
+    [request start];
+    agent.beforeCancel = nil;
+    if (restarts == 0) startAgain();
+    XCTAssertTrue([self waitUntil:^{ return (BOOL)(events.count > 0); }]);
+    XCTAssertEqualObjects(events, @[@"new"]);
+    XCTAssertEqual(restarts, 1);
+}
+
+#pragma mark - What is released when something is replaced
+
+/// Before: it was released with the lock, and the app crashed when its dealloc used the request
+- (void)replaceAccessoryWith:(void (^)(HJCoreRequest *request, void *accessory))replace {
+    for (HJCoreRequest *request in @[[self request:@"/ok"], [self batch:@[]], [self chain:@[]]]) {
+        request.requestAccessories = nil;
+        __weak HJCoreRequest *weakRequest = request;
+        __block int deallocs = 0;
+        void *pointer = NULL;
+        @autoreleasepool {
+            HJRequestEventAccessory *accessory = [HJRequestEventAccessory new];
+            HJTestOwner *owner = [HJTestOwner ownerWithBlock:^{
+                deallocs++;
+                (void)weakRequest.requestAccessories.count;
+            }];
+            accessory.didStopBlock = ^(id r) { (void)owner; };
+            [request addAccessory:accessory];
+            pointer = (__bridge void *)accessory;
+        }
+        @autoreleasepool { replace(request, pointer); }
+        XCTAssertEqual(deallocs, 1, @"%@", request);
+    }
+}
+
+- (void)testDeallocOfAnAccessoryThatIsAssignedOver {
+    [self replaceAccessoryWith:^(HJCoreRequest *request, void *accessory) { request.requestAccessories = nil; }];
+}
+
+- (void)testDeallocOfAnAccessoryThatIsRemoved {
+    [self replaceAccessoryWith:^(HJCoreRequest *request, void *accessory) {
+        // The array has the last reference
+        SEL selector = NSSelectorFromString(@"removeAccessory:");
+        ((void (*)(id, SEL, void *))[request methodForSelector:selector])(request, selector, accessory);
+    }];
+}
+
+- (void)testDeallocOfAnAccessoryOfAnEarlierRun {
+    [self replaceAccessoryWith:^(HJCoreRequest *request, void *accessory) {
+        SEL selector = NSSelectorFromString(@"replaceSingleRunAccessory:ofClass:");
+        ((void (*)(id, SEL, id, Class))[request methodForSelector:selector])(request, selector, [HJRequestEventAccessory new], HJRequestEventAccessory.class);
+        XCTAssertEqual(request.requestAccessories.count, 1);
+    }];
+}
+
+/// The blocks of a run that was stopped have the last reference to a page
+- (void)testDeallocOfTheBlocksOfAStoppedBatch {
+    HJBatchRequest *batch = [[HJBatchRequest alloc] initWithRequestArray:@[[self request:@"/ok"]]];
+    __weak HJBatchRequest *weakBatch = batch;
+    __block int deallocs = 0;
+    @autoreleasepool {
+        HJTestOwner *page = [HJTestOwner ownerWithBlock:^{
+            deallocs++;
+            [weakBatch stop];
+        }];
+        [batch startWithCompletionBlockWithSuccess:^(HJBatchRequest *b) { (void)page; } failure:^(HJBatchRequest *b) { (void)page; }];
+    }
+    [batch stop];
+    __block int successes = 0;
+    [batch startWithCompletionBlockWithSuccess:^(HJBatchRequest *b) { successes++; } failure:^(HJBatchRequest *b) { XCTFail(); }];
+    XCTAssertEqual(deallocs, 1);
+    XCTAssertTrue([self waitUntil:^{ return (BOOL)(successes == 1); }]);
+}
+
+- (void)testDeallocOfTheLastResultOfABatch {
+    for (NSString *key in @[@"error", @"failedRequest", @"failedRequestArray"]) {
+        HJBatchRequest *batch = [[HJBatchRequest alloc] initWithRequestArray:@[[self request:@"/ok"]]];
+        __weak HJBatchRequest *weakBatch = batch;
+        __block int deallocs = 0;
+        @autoreleasepool {
+            HJTestOwner *owner = [HJTestOwner ownerWithBlock:^{
+                deallocs++;
+                [weakBatch stop];
+            }];
+            HJOwningRequest *request = [HJOwningRequest new];
+            request.owner = owner;
+            id value = @{ @"error": [NSError errorWithDomain:@"app" code:1 userInfo:@{ @"owner": owner }],
+                          @"failedRequest": request, @"failedRequestArray": @[request] }[key];
+            [batch setValue:value forKey:key];
+        }
+        @autoreleasepool { [batch start]; }
+        XCTAssertEqual(deallocs, 1, @"%@", key);
+    }
+}
+
+- (void)testDeallocOfTheLastResultOfARequest {
+    for (NSNumber *cached in @[@YES, @NO]) {
+        HJTestRequest *request = [self request:@"/ok"];
+        __weak HJTestRequest *weakRequest = request;
+        __block int deallocs = 0;
+        @autoreleasepool {
+            // From the cache: replaced by the next start. Otherwise by the next answer.
+            NSObject *result = [NSClassFromString(@"HJRequestResult") new];
+            [result setValue:[HJTestOwner ownerWithBlock:^{
+                deallocs++;
+                (void)weakRequest.isLoadMore;
+            }] forKey:@"object"];
+            [result setValue:cached forKey:@"cached"];
+            [request setValue:result forKey:@"result"];
+        }
+        __block int successes = 0;
+        @autoreleasepool {
+            [request startWithCompletionBlockWithSuccess:^(HJCoreRequest *r) { successes++; } failure:nil];
+        }
+        XCTAssertTrue([self waitUntil:^{ return (BOOL)(successes == 1); }]);
+        XCTAssertEqual(deallocs, 1);
+    }
+}
+
+/// The record of the agent can have the last reference to a request
+- (void)testDeallocOfARequestThatTheAgentForgets {
+    for (NSString *name in @[@"removeTaskFromRecord:", @"takeRun:"]) {
+        HJNetworkAgent *agent = [HJNetworkAgent agentWithConfig:[HJNetworkConfig config]];
+        NSObject *run = [NSObject new];
+        XCTestExpectation *ended = [self expectationWithDescription:name];
+        __block int deallocs = 0;
+        @autoreleasepool {
+            HJOwningRequest *request = [HJOwningRequest new];
+            request.owner = [HJTestOwner ownerWithBlock:^{
+                deallocs++;
+                [agent cancelAllRequests];
+            }];
+            [[agent valueForKey:@"_requestsRecord"] setObject:request forKey:run];
+        }
+        // On another thread: it would wait for its own lock forever
+        [NSThread detachNewThreadWithBlock:^{
+            @autoreleasepool {
+                SEL selector = NSSelectorFromString(name);
+                ((void (*)(id, SEL, id))[agent methodForSelector:selector])(agent, selector, run);
+            }
+            [ended fulfill];
+        }];
+        [self waitForExpectations:@[ended] timeout:5];
+        XCTAssertEqual(deallocs, 1);
+    }
+}
+
+#pragma mark - A batch that overrides start
+
+/// Before: the methods with blocks did not call it
+- (void)testOverriddenStartOfABatchIsCalled {
+    NSArray *starts = @[
+        ^(HJBatchRequest *batch, void (^success)(HJBatchRequest *)) { [batch startWithCompletionBlockWithSuccess:success failure:nil]; },
+        ^(HJBatchRequest *batch, void (^success)(HJBatchRequest *)) { [batch startWithCompletionBlockWithSuccess:success failure:nil loadMore:YES]; },
+        ^(HJBatchRequest *batch, void (^success)(HJBatchRequest *)) { [batch startWithWillStart:nil willStop:nil success:success failure:nil didStop:nil]; }];
+    for (NSUInteger i = 0; i < starts.count; i++) {
+        for (NSNumber *kind in @[@(HJOverriddenStartNow), @(HJOverriddenStartLater)]) {
+            HJOverridingBatch *batch = [[HJOverridingBatch alloc] initWithRequestArray:@[[self request:@"/ok"]]];
+            batch.kind = kind.integerValue;
+            __block int successes = 0;
+            void (^start)(HJBatchRequest *, void (^)(HJBatchRequest *)) = starts[i];
+            start(batch, ^(HJBatchRequest *b) { successes++; });
+            XCTAssertEqual(batch.starts, 1);
+            XCTAssertTrue(batch.sawBlock, @"set before");
+            XCTAssertEqual(batch.sawLoadMore, i == 1);
+            XCTAssertTrue([self waitUntil:^{ return (BOOL)(successes == 1); }], @"%lu %@", (unsigned long)i, kind);
+        }
+    }
+}
+
+- (void)testOverriddenStartOfABatchThatDoesNotStart {
+    HJOverridingBatch *batch = [[HJOverridingBatch alloc] initWithRequestArray:@[[self request:@"/ok"]]];
+    batch.kind = HJOverriddenStartNever;
+    [batch startWithCompletionBlockWithSuccess:^(HJBatchRequest *b) { XCTFail(); } failure:^(HJBatchRequest *b) { XCTFail(); }];
+    XCTAssertEqual(self.server.requests.count, 0);
+    // It is not running, so it can be started, also by an override that stops the last run first
+    for (NSNumber *kind in @[@(HJOverriddenStartNow), @(HJOverriddenStartAfterStop)]) {
+        batch.kind = kind.integerValue;
+        __block int successes = 0;
+        [batch startWithCompletionBlockWithSuccess:^(HJBatchRequest *b) { successes++; } failure:^(HJBatchRequest *b) { XCTFail(); }];
+        XCTAssertTrue([self waitUntil:^{ return (BOOL)(successes == 1); }], @"%@", kind);
+    }
+}
+
+/// The run that was stopped is still reported when the next start does not take place
+- (void)testStoppedBatchIsReportedWhenTheNextStartIsRefused {
+    HJOverridingBatch *batch = [[HJOverridingBatch alloc] initWithRequestArray:@[[self request:@"/slow"]]];
+    batch.delegate = _observer;
+    [batch start];
+    [batch stop];
+    batch.kind = HJOverriddenStartNever;
+    [batch startWithCompletionBlockWithSuccess:nil failure:nil];
+    XCTAssertTrue([self waitForEvent:@"failed"]);
+}
+
+/// The blocks and loadMore belong to the start that won
+- (void)testConcurrentStartsOfABatchWithBlocks {
+    for (int round = 0; round < 20; round++) @autoreleasepool {
+        HJBatchRequest *batch = [[HJBatchRequest alloc] initWithRequestArray:@[[self request:@"/ok"]]];
+        __block int ends = 0;
+        __block BOOL matches = NO;
+        HJTestConcurrently(8, ^(size_t i) {
+            BOOL loadMore = i % 2;
+            void (^block)(HJBatchRequest *) = ^(HJBatchRequest *b) { ends++; matches = b.isLoadMore == loadMore; };
+            [batch startWithCompletionBlockWithSuccess:block failure:block loadMore:loadMore];
+        });
+        XCTAssertTrue([self waitUntil:^{ return (BOOL)(ends > 0); }]);
+        XCTAssertEqual(ends, 1);
+        XCTAssertTrue(matches);
+    }
 }
 
 @end

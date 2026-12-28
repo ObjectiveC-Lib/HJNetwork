@@ -6,6 +6,7 @@
 #import <XCTest/XCTest.h>
 #import <HJNetwork/HJDNSResolve.h>
 #import <HJNetwork/HJNetworkLog.h>
+#import "../../HJNetwork/DNS/HJDNSServer.h"
 #import "HJTestServer.h"
 
 @interface HJDNSTests : XCTestCase
@@ -71,6 +72,16 @@
     HJAssertResolves(manager, @"https://path.test/v1", @"https://gateway.test/api/v1 | gateway.test");
     HJAssertResolves(manager, @"https://other.test/v1", @"https://other.test/v1 | other.test");
     HJAssertResolves(manager, @"https://203.0.113.9/v1", @"https://203.0.113.9/v1 | (null)");
+}
+
+/// [M6] IPv6 Host header must bracket the address, especially with a non-default port.
+- (void)testIPv6HostHeaderUsesBrackets {
+    HJDNSServer *withPort = [HJDNSServer serverWithURL:@"https://[2001:db8::1]:8443/v1"];
+    XCTAssertEqualObjects(withPort.hostHeader, @"[2001:db8::1]:8443");
+    HJDNSServer *defaultPort = [HJDNSServer serverWithURL:@"https://[2001:db8::1]:443/v1"];
+    XCTAssertEqualObjects(defaultPort.hostHeader, @"[2001:db8::1]");
+    HJDNSServer *noPort = [HJDNSServer serverWithURL:@"http://[2001:db8::1]/v1"];
+    XCTAssertEqualObjects(noPort.hostHeader, @"[2001:db8::1]");
 }
 
 /// Before: the address was replaced in the query too
@@ -479,6 +490,39 @@
             }
         }
     });
+}
+
+/// [N-L4] Nested mapping reachable from both key and keyWithoutPort must only increment failCount once per failure.
+- (void)testNestedMapFailureIsCountedOnceAcrossPortAndPortlessKeys {
+    HJDNSResolveManager *manager = [self managerWithDNS:@{
+        @"https://a.test:8443": @[@"https://pool.test"],
+        @"https://a.test": @[@"https://pool.test"],
+        @"https://pool.test": @[@"https://203.0.113.1:8443", @"https://203.0.113.2:8443"],
+    }];
+    manager.negativeCount = 2;
+
+    // One failure on 203.0.113.1:8443 should leave it usable (failCount == 1 < 2)
+    [manager setNegativeUrl:@"https://203.0.113.1:8443/x" host:@"a.test:8443"];
+    // Disable 203.0.113.2:8443 completely (2 failures)
+    [manager setNegativeUrl:@"https://203.0.113.2:8443/x" host:@"a.test:8443"];
+    [manager setNegativeUrl:@"https://203.0.113.2:8443/x" host:@"a.test:8443"];
+
+    HJAssertResolves(manager, @"https://a.test:8443/x", @"https://203.0.113.1:8443/x | pool.test");
+}
+
+/// [N-L5] HJDNSNormalizeMap must reject values with query or fragment while allowing pure path prefixes.
+- (void)testMapRejectsValuesWithQueryOrFragment {
+    HJDNSResolveManager *manager = [self managerWithDNS:@{
+        @"https://q.test": @[
+            @"https://203.0.113.1?foo=1",
+            @"https://203.0.113.2/api?bar=2",
+            @"https://203.0.113.3#frag",
+            @"https://203.0.113.4/api#frag"
+        ],
+        @"https://p.test": @[@"https://203.0.113.5/api"],
+    }];
+    HJAssertResolves(manager, @"https://q.test/path", @"https://q.test/path | q.test");
+    HJAssertResolves(manager, @"https://p.test/path", @"https://203.0.113.5/api/path | p.test");
 }
 
 @end

@@ -27,7 +27,7 @@ jobs:
   test:
     name: Tests (${{ matrix.name }})
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 60   # the tests can run three times, see run-tests.sh
     strategy:
       fail-fast: false
       matrix:
@@ -41,25 +41,25 @@ jobs:
         run: .github/boot-simulator.sh
       - name: Test
         run: |
-          xcodebuild test -scheme HJNetwork-Package -destination "$DESTINATION" \
+          .github/run-tests.sh "$RUNNER_TEMP" xcodebuild test -scheme HJNetwork-Package -destination "$DESTINATION" \
             -configuration ${{ matrix.configuration }} ENABLE_TESTABILITY=YES \
-            -enableThreadSanitizer ${{ matrix.sanitizer }} \
-            -resultBundlePath "$RUNNER_TEMP/result.xcresult" | tee "$RUNNER_TEMP/build.log"
+            -enableThreadSanitizer ${{ matrix.sanitizer }}
       - name: All test classes ran
         run: .github/check-tests.sh "$RUNNER_TEMP/build.log"
       - name: No data races
         if: matrix.sanitizer == 'YES'
         run: |
-          if grep -A 30 "WARNING: ThreadSanitizer" "$RUNNER_TEMP/build.log"; then exit 1; fi
+          if grep -A 30 "WARNING: ThreadSanitizer" "$RUNNER_TEMP"/build*.log; then exit 1; fi
       - name: No warnings
-        run: .github/check-warnings.sh "$RUNNER_TEMP/build.log"
+        # Only the first run compiles
+        run: for log in "$RUNNER_TEMP"/build*.log; do .github/check-warnings.sh "$log"; done
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: tests-${{ matrix.name }}
           path: |
-            ${{ runner.temp }}/result.xcresult
-            ${{ runner.temp }}/build.log
+            ${{ runner.temp }}/result*.xcresult
+            ${{ runner.temp }}/build*.log
 
   lint:
     name: pod lib lint
@@ -86,8 +86,8 @@ jobs:
       - name: Get AFNetworking, HJCache and HJTask, the examples use the code next to HJNetwork
         run: |
           git clone --depth 1 --branch 4.0.4 https://github.com/ObjectiveC-Lib/AFNetworking.git ../AFNetworking
-          git clone --depth 1 https://github.com/ObjectiveC-Lib/HJCache.git ../HJCache
-          git clone --depth 1 https://github.com/ObjectiveC-Lib/HJTask.git ../HJTask
+          git clone --depth 1 --branch 3.1.0 https://github.com/ObjectiveC-Lib/HJCache.git ../HJCache
+          git clone --depth 1 --branch 2.2.0 https://github.com/ObjectiveC-Lib/HJTask.git ../HJTask
       - name: Boot the simulator
         run: .github/boot-simulator.sh
       - name: Run the ObjC example

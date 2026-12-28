@@ -8,6 +8,7 @@
 
 #import "HJCanonicalRequest.h"
 #import "HJCustomScheme.h"
+#include <unistd.h>
 #include <xlocale.h>
 
 #pragma mark * URL canonicalization steps
@@ -260,16 +261,44 @@ extern BOOL HJShouldReadBodyOfRequest(NSURLRequest *request) {
     return length > 0 || [request.HTTPMethod isEqualToString:@"POST"];
 }
 
-extern NSData * HJReadBodyStream(NSInputStream *stream, BOOL (NS_NOESCAPE ^shouldStop)(void)) {
+/// Whether a read would wait for data. Only the streams of the system are asked: those of an app can also say NO at their
+/// end, which only another read finds.
+static BOOL HJStreamWaitsForData(NSInputStream *stream) {
+    static Class systemClass;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ systemClass = [[NSInputStream inputStreamWithData:NSData.data] class]; });
+    if (![stream isKindOfClass:systemClass] || stream.streamStatus != NSStreamStatusOpen || stream.hasBytesAvailable) return NO;
+    // A stream of empty data says NO as well. This lets it find out that it is at its end.
+    uint8_t *bytes = NULL;
+    NSUInteger length = 0;
+    [stream getBuffer:&bytes length:&length];
+    return stream.streamStatus == NSStreamStatusOpen && !stream.hasBytesAvailable;
+}
+
+extern NSData * HJReadBodyStream(NSInputStream *stream, BOOL (NS_NOESCAPE ^shouldStop)(void), void (NS_NOESCAPE ^didRead)(void)) {
     uint8_t buffer[16 * 1024];
     NSMutableData *data = [NSMutableData data];
+    const useconds_t shortestPause = 500, longestPause = 50 * 1000;
+    useconds_t pause = shortestPause;
+    BOOL complete = NO;
     [stream open];
-    NSInteger count = 0;
-    // Not -hasBytesAvailable: some streams always return YES
-    while (!shouldStop() && (count = [stream read:buffer maxLength:sizeof(buffer)]) > 0) {
-        [data appendBytes:buffer length:count];
+    while (!shouldStop()) {
+        // A read that waits for data can't be interrupted
+        if (HJStreamWaitsForData(stream)) {
+            usleep(pause);
+            pause = MIN(pause * 2, longestPause);
+            continue;
+        }
+        pause = shortestPause;
+        NSInteger count = [stream read:buffer maxLength:sizeof(buffer)];
+        if (count <= 0) {
+            complete = count == 0 && !shouldStop();
+            break;
+        }
+        if ((long long)data.length + (long long)count > HJBufferedBodyLimit) break;
+        [data appendBytes:buffer length:(NSUInteger)count];
+        if (didRead) didRead();
     }
-    BOOL complete = count == 0 && !shouldStop();
     [stream close];
     return complete ? data : nil;
 }

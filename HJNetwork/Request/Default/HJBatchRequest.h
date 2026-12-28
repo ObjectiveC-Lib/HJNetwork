@@ -14,6 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
 @class HJBatchRequest;
 @protocol HJRequestAccessory;
 
+///  All delegate methods are called on the main queue.
 @protocol HJBatchRequestDelegate <NSObject>
 @optional
 - (void)batchRequestFinished:(HJBatchRequest *)batchRequest;
@@ -25,6 +26,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 @property (nonatomic) NSInteger tag;
 @property (nonatomic, strong, readonly) NSArray<HJBaseRequest *> *requestArray;
+///  Thread-safe. Getter returns a copy and setter copies the array; use `addAccessory:` or assign this property to modify.
+///  `requestWillStart:` runs synchronously on the calling thread of `start`; `requestWillStop:` / `requestDidStop:` run
+///  synchronously on the calling thread of `stop`, or on the main queue when the batch finishes normally.
 @property (nonatomic, strong, nullable) NSMutableArray<id<HJRequestAccessory>> *requestAccessories;
 
 @property (nonatomic, weak, nullable) id<HJBatchRequestDelegate> delegate;
@@ -46,7 +50,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readwrite, getter=isLoadMore) BOOL loadMore;
 
 
-- (instancetype)initWithRequestArray:(NSArray<HJBaseRequest *> *)requestArray;
+- (nullable instancetype)initWithRequestArray:(NSArray<HJBaseRequest *> *)requestArray;
 
 - (void)addAccessory:(id<HJRequestAccessory>)accessory;
 
@@ -59,11 +63,14 @@ NS_ASSUME_NONNULL_BEGIN
 ///  An empty batch finishes successfully. The batch is kept while it runs.
 ///  If another batch or chain runs the same request, it is started again, and both get the last answer, also if one of
 ///  them stops it.
+///  `requestWillStart:` runs synchronously on the calling thread; completion and delegate callbacks run on the main queue.
+///  While the batch runs, this and the methods below do nothing. The methods below call `start`, also that of a subclass,
+///  after the blocks and `loadMore` have been set.
 - (void)start;
 
-///  Cancels the requests that have not ended. The accessories are told right away, if the batch was running. Then the
-///  delegate and the failure block are called once, with `NSURLErrorCancelled` as `error`; not if the batch is started
-///  again before.
+///  Cancels the requests that have not ended. The accessories are told synchronously on the calling thread, if the batch
+///  was running. Then the delegate and the failure block are called once on the main queue, with `NSURLErrorCancelled` as
+///  `error`; not if the batch is started again before.
 - (void)stop;
 
 - (void)startWithCompletionBlockWithSuccess:(nullable void (^)(HJBatchRequest *batchRequest))success

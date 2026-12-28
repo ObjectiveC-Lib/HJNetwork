@@ -64,12 +64,22 @@ typedef void (^HJCacheWriteBlock)(__kindof HJCoreRequest *request, NSData *data,
 /// How a request reports to a batch or chain
 typedef void (^HJGroupCompletionBlock)(__kindof HJCoreRequest *request, BOOL succeed);
 
-@interface HJCoreRequest (Run)
+typedef NS_ENUM(NSInteger, HJRequestRunState) {
+    HJRequestRunStateActive = 0,
+    HJRequestRunStateStopped,
+    HJRequestRunStateReplaced,
+};
+
+@protocol HJRequestAccessoryHost <NSObject>
+- (nullable NSArray<id<HJRequestAccessory>> *)accessoriesSnapshot;
+- (void)removeAccessory:(id<HJRequestAccessory>)accessory;
+- (void)replaceSingleRunAccessory:(id<HJRequestAccessory>)accessory ofClass:(Class)cls;
+@end
+
+@interface HJCoreRequest (Run) <HJRequestAccessoryHost>
 /// Identifies the current run: the task, or any object when there is no task (yet).
 /// A request can be started again before the last run has ended, the old run is then no longer reported.
 @property (atomic, strong, readonly, nullable) id currentRun;
-/// The run that `start` has begun, for `addRequest:`, which takes it
-@property (nonatomic, strong, nullable) id startedRun;
 /// The agent that carries out the current run, also when `networkAgent` has changed since
 @property (atomic, weak, nullable) HJNetworkAgent *runningAgent;
 /// Set by `stop`: the accessories know already, and the run ends as cancelled.
@@ -97,8 +107,16 @@ typedef void (^HJGroupCompletionBlock)(__kindof HJCoreRequest *request, BOOL suc
 - (BOOL)isRunNumber:(NSUInteger)number task:(NSURLSessionTask *_Nullable *_Nonnull)task run:(id _Nullable *_Nonnull)run;
 /// The same for this run. nil if it is not the current one.
 - (nullable dispatch_block_t)blockToStopRun:(id)run;
+/// Starts a new run directly passing `bypassCacheRead` instead of mutating shared state.
+- (void)startWithBypassCacheRead:(BOOL)bypassCacheRead;
+/// Called atomically inside `beginRun:` while holding `_runLock`.
+- (void)lockedWillBeginRun;
 /// Replaces the last run, which is no longer reported.
 - (void)beginRun:(id)run;
+/// Checks whether `run` is still current and not stopped, atomically under `_runLock`.
+- (HJRequestRunState)stateOfRun:(id)run;
+/// Sets `runningAgent` only if `run` is still the current run.
+- (void)setRunningAgent:(nullable HJNetworkAgent *)agent forRun:(id)run;
 /// The run goes on as this task. NO: it is not the current one any more.
 - (BOOL)continueRun:(id)run withTask:(NSURLSessionTask *)task;
 /// Runs the file commit only if the run is current and has not been stopped. A successful commit prevents cancellation.
@@ -109,7 +127,7 @@ typedef void (^HJGroupCompletionBlock)(__kindof HJCoreRequest *request, BOOL suc
 @end
 
 
-/// Calls the method of HJRequestAccessory for all accessories that have it. They can change the array meanwhile.
+/// Calls the method of HJRequestAccessory for all accessories in an already-copied snapshot.
 FOUNDATION_EXTERN void HJNotifyAccessories(NSArray<id<HJRequestAccessory>> *_Nullable accessories, SEL selector, id request);
 
 
@@ -118,10 +136,12 @@ FOUNDATION_EXTERN void HJNotifyAccessories(NSArray<id<HJRequestAccessory>> *_Nul
                                        cacheRequest:(nullable NSURLRequest *)cacheRequest
                                          logicalURL:(nullable NSString *)logicalURL
                                       configuration:(NSURLSessionConfiguration *)configuration
+                                    bypassCacheRead:(BOOL)bypassCacheRead
                                               write:(HJCacheWriteBlock _Nullable *_Nonnull)write;
 @end
 
 @interface HJNetworkAgent (Private)
+- (void)addRequest:(HJCoreRequest *)request run:(nullable id)run bypassCacheRead:(BOOL)bypassCacheRead;
 - (nullable NSURLRequest *)buildURLRequest:(HJCoreRequest *)request
                                 logicalURL:(NSString *_Nullable *_Nullable)logicalURL
                               cacheRequest:(NSURLRequest *_Nullable *_Nullable)cacheRequest

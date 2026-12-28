@@ -16,6 +16,14 @@
 #import <HJTask/HJTask.h>
 #import <stdatomic.h>
 
+@interface HJLowercaseMethodURLRequest : NSURLRequest
+@property (nonatomic, copy) NSString *rawMethod;
+@end
+
+@implementation HJLowercaseMethodURLRequest
+- (NSString *)HTTPMethod { return self.rawMethod; }
+@end
+
 @interface HJRetryTestRequest : HJBaseRequest
 @property (nonatomic, copy) NSString *url;
 @property (nonatomic, copy) void (^onStart)(void);
@@ -23,6 +31,7 @@
 @property (nonatomic, assign) HJRequestMethod method;
 @property (nonatomic, strong) id requestArgumentForTest;
 @property (nonatomic, copy) NSURLRequest *customRequest;
+@property (nonatomic, copy) NSString *overrideOriginalMethod;
 @end
 
 @implementation HJRetryTestRequest
@@ -30,12 +39,30 @@
 - (HJRequestMethod)requestMethod { return self.method; }
 - (id)requestArgument { return self.requestArgumentForTest; }
 - (NSURLRequest *)buildCustomUrlRequest { return self.customRequest; }
+- (NSURLRequest *)originalRequest {
+    NSURLRequest *req = [super originalRequest];
+    if (self.overrideOriginalMethod && req.URL) {
+        HJLowercaseMethodURLRequest *custom = [[HJLowercaseMethodURLRequest alloc] initWithURL:req.URL];
+        custom.rawMethod = self.overrideOriginalMethod;
+        return custom;
+    }
+    return req;
+}
 - (NSInteger)cacheTimeInSeconds { return -1; }
 - (id)jsonValidator { return self.failsValidation ? @{ @"ok": NSString.class } : nil; }
 - (void)start {
     if (self.onStart) self.onStart();
     [super start];
 }
+@end
+
+/// Sends nothing
+@interface HJRetryIdleRequest : HJCoreRequest
+@property (nonatomic, copy) dispatch_block_t onDealloc;
+@end
+@implementation HJRetryIdleRequest
+- (void)start { }
+- (void)dealloc { if (_onDealloc) _onDealloc(); }
 @end
 
 @interface HJRetryRequestTests : XCTestCase
@@ -215,7 +242,7 @@
 
 /// Also for small bodies, for other ways to send a body, and together with a block of the request itself
 - (void)testUploadProgress {
-    NSData *small = [NSMutableData dataWithLength:10], *big = [NSMutableData dataWithLength:2000000];
+    NSData *small = [NSMutableData dataWithLength:10], *big = [NSMutableData dataWithLength:HJTestLength(2000000, 50000)];
     for (NSString *kind in @[@"form", @"small", @"custom", @"patch"]) {
         __block int64_t sent = -1, total = -1, own = -1;
         __block BOOL done = NO;
@@ -228,7 +255,7 @@
                 request.customRequest = custom;
             } else if ([kind isEqualToString:@"patch"]) {
                 request.method = HJRequestMethodPATCH;
-                request.requestArgumentForTest = @{ @"a": [@"" stringByPaddingToLength:2000000 withString:@"x" startingAtIndex:0] };
+                request.requestArgumentForTest = @{ @"a": [@"" stringByPaddingToLength:big.length withString:@"x" startingAtIndex:0] };
             } else {
                 request.method = HJRequestMethodPOST;
                 request.constructingBodyBlock = ^(id<AFMultipartFormData> form) {
@@ -396,6 +423,37 @@
         XCTAssertEqual(source.status, run == 3 ? HJRetryRequestStatusSuccess : HJRetryRequestStatusFailure);
         XCTAssertEqual(_server.requests.count, run == 3 ? 5 : run * 2);
     }
+}
+
+/// HJTaskManager sets the properties for the next run before it starts that. Before: the current run used them.
+- (void)testRunKeepsItsHandlers {
+    NSMutableArray<HJRetryIdleRequest *> *requests = [NSMutableArray array];
+    NSMutableArray<NSString *> *events = [NSMutableArray array];
+    HJRetryRequestSource *source = [[HJRetryRequestSource alloc] initWithConfig:_config];
+    source.retryRequestBlock = ^HJCoreRequest *{
+        [requests addObject:[HJRetryIdleRequest new]];
+        return requests.lastObject;
+    };
+    void (^useHandlers)(NSString *) = ^(NSString *name) {
+        source.taskProgress = ^(NSProgress *progress) { [events addObject:[name stringByAppendingString:@" progress"]]; };
+        source.taskCompletion = ^(id info, NSError *error) { [events addObject:[name stringByAppendingString:@" completion"]]; };
+    };
+    useHandlers(@"first");
+    [source startTask];
+    XCTAssertEqual(requests.count, 1);
+    useHandlers(@"second");
+    NSProgress *progress = [NSProgress discreteProgressWithTotalUnitCount:1];
+    HJRetryIdleRequest *first = requests[0];
+    first.uploadProgressBlock(progress);
+    first.successCompletionBlock(first);
+    XCTAssertEqualObjects(events, (@[@"first progress", @"first completion"]));
+    
+    [events removeAllObjects];
+    [source startTask];
+    HJRetryIdleRequest *second = requests[1];
+    second.uploadProgressBlock(progress);
+    second.successCompletionBlock(second);
+    XCTAssertEqualObjects(events, (@[@"second progress", @"second completion"]));
 }
 
 /// Releasing the manager ends its requests, also while they wait
@@ -614,13 +672,14 @@
     _config.shouldRetryBlock = ^BOOL(HJCoreRequest *request, NSError *error) {
         return [HJRetryPolicy isTemporaryError:error statusCode:request.response.statusCode];
     };
+    NSData *body = [NSMutableData dataWithLength:HJTestLength(3000000, 50000)];
     __block int64_t sent = 0, total = 0;
     __block NSInteger restarts = 0;
     __block BOOL done = NO;
     [HJRetryRequestManager requestWithConfig:_config retryRequest:^HJCoreRequest *{
         HJRetryTestRequest *request = [self request];
         request.method = HJRequestMethodPOST;
-        request.constructingBodyBlock = ^(id<AFMultipartFormData> form) { [form appendPartWithFormData:[NSMutableData dataWithLength:3000000] name:@"file"]; };
+        request.constructingBodyBlock = ^(id<AFMultipartFormData> form) { [form appendPartWithFormData:body name:@"file"]; };
         return request;
     } requestProgress:^(NSProgress *progress) {
         if (progress.completedUnitCount < sent) restarts++;
@@ -632,7 +691,7 @@
     }];
     XCTAssertTrue([self waitUntil:^{ return done; }]);
     XCTAssertEqual(_server.requests.count, 3);
-    XCTAssertGreaterThan(total, 3000000);
+    XCTAssertGreaterThan(total, (int64_t)body.length);
     XCTAssertEqual(sent, total);
     XCTAssertLessThanOrEqual(restarts, 2);
 }
@@ -749,6 +808,38 @@
         XCTAssertEqual(config.retryCount, 7);
         XCTAssertEqual(config.retryInterval, 9);
     }
+}
+
+/// [N-L17] Lowercase/mixed-case idempotent HTTP method on originalRequest must be uppercased before idempotency check.
+- (void)testLowercaseIdempotentMethodIsRetried {
+    _failures = 1;
+    _config.retryCount = 1;
+    [self run:^HJCoreRequest *{
+        HJRetryTestRequest *request = [self request];
+        request.overrideOriginalMethod = @"get";
+        return request;
+    }];
+    XCTAssertEqual(_result, HJRetryRequestStatusSuccess);
+    XCTAssertEqual(_server.requests.count, 2);
+}
+
+/// Before: released with the lock, and the app crashed when its dealloc used the source
+- (void)testDeallocOfTheRequestThatIsReplaced {
+    HJRetryRequestSource *source = [[HJRetryRequestSource alloc] initWithConfig:_config];
+    __weak HJRetryRequestSource *weakSource = source;
+    __block int deallocs = 0;
+    source.retryRequestBlock = ^HJCoreRequest *{
+        HJRetryIdleRequest *request = [HJRetryIdleRequest new];
+        request.onDealloc = ^{
+            deallocs++;
+            if (deallocs == 1) [weakSource cancelTask];
+        };
+        return request;
+    };
+    @autoreleasepool { [source startTask]; }
+    XCTAssertEqual(deallocs, 0);
+    @autoreleasepool { [source startTask]; }
+    XCTAssertGreaterThan(deallocs, 0);
 }
 
 @end

@@ -33,7 +33,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// - 登记 CA 证书：信任它签发的证书，仍然检查域名和有效期；服务器需要在证书链中带上这个 CA。
 + (void)setCertificatePublicKeys:(NSArray<NSString *> *)keys;
 
-+ (BOOL)isIPAddress:(NSString *)address;
++ (BOOL)isIPAddress:(nullable NSString *)address;
 
 /// 等同于 securityPolicy 传 nil。
 + (void)challenge:(NSURLAuthenticationChallenge *)challenge

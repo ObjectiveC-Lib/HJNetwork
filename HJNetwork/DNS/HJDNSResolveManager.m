@@ -180,13 +180,12 @@
     if (self.debug) HJLog(nil, @"DNS set %@: MapKey = %@, MapValue = %@", isNegative ? @"Negative" : @"Positive", keyServer.key, address.key);
     
     HJDNSMap *map = self.dnsMap;
-    // With and without the port, the map can contain either
-    for (NSString *key in [NSOrderedSet orderedSetWithObjects:keyServer.key, keyServer.keyWithoutPort, nil]) {
-        if (isNegative) {
-            [map setNegativeDNSValue:address.key key:key];
-        } else {
-            [map setPositiveDNSValue:address.key key:key];
-        }
+    // With and without the port, the map can contain either; merge reachable keys so nested entries are marked once.
+    NSArray<NSString *> *keys = [NSOrderedSet orderedSetWithObjects:keyServer.key, keyServer.keyWithoutPort, nil].array;
+    if (isNegative) {
+        [map setNegativeDNSValue:address.key keys:keys];
+    } else {
+        [map setPositiveDNSValue:address.key keys:keys];
     }
 }
 

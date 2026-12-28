@@ -21,8 +21,21 @@ NSString *HJNetworkMD5Data(NSData *data) {
     
     unsigned char digest[CC_MD5_DIGEST_LENGTH];
 #pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    CC_MD5(data.bytes, (CC_LONG)data.length, digest);
+#pragma clang diagnostic ignored "-Wdeprecated-declarations" // MD5 is used for cache/file keys, not cryptographic security
+    CC_MD5_CTX ctx;
+    CC_MD5_Init(&ctx);
+    CC_MD5_CTX *ctxPtr = &ctx;
+    [data enumerateByteRangesUsingBlock:^(const void *bytes, NSRange byteRange, BOOL *stop) {
+        const uint8_t *cursor = bytes;
+        NSUInteger remaining = byteRange.length;
+        while (remaining > 0) {
+            CC_LONG chunk = (CC_LONG)MIN(remaining, (NSUInteger)UINT32_MAX);
+            CC_MD5_Update(ctxPtr, cursor, chunk);
+            cursor += chunk;
+            remaining -= chunk;
+        }
+    }];
+    CC_MD5_Final(digest, &ctx);
 #pragma clang diagnostic pop
     
     NSMutableString *output = [NSMutableString stringWithCapacity:CC_MD5_DIGEST_LENGTH * 2];

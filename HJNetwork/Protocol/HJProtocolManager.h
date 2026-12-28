@@ -26,6 +26,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// They have no effect while the app has its own delegate, see +[HJURLProtocol setDelegate:].
 @interface HJProtocolManager : NSObject
 
+///  See HJDNSNode for addresses that can be used. The currentRequest of the task gets the URL of the node, except after a redirect:
+///  then it has the original domain. The system stores the response under that URL, in the cache of the session of the app. A request
+///  for a domain does not use what is stored: domains with the same node do not get the answers of each other, and
+///  NSURLRequestReturnCacheDataDontLoad fails. One for the address of the node itself can get the answer of a domain if it uses the
+///  same URLCache, whether it goes through HJURLProtocol or not.
 @property (atomic,   copy, nullable) HJDNSNodeBlock dnsNodeBlock;
 ///  Added to requests that don't have these fields yet.
 @property (atomic,   copy, nullable) NSDictionary <NSString *, NSString *>*requestHeaderField;
@@ -57,6 +62,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)unregisterProtocol:(Class)protocol;
 
 /// `selector` is a method of the HJURLProtocol subclass that answers the request; nothing is registered without it.
+/// @param scheme A scheme, such as `myapp`, or a URL with it. To answer the http and https requests of a host, pass a
+/// URL, such as `https://www.example.com`: `www.example.com` alone is taken as a scheme and matches none of them.
 + (void)registerCustomScheme:(NSString *)scheme selector:(nullable SEL)selector;
 + (void)unregisterCustomScheme:(NSString *)scheme;
 

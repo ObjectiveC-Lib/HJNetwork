@@ -8,6 +8,7 @@
 
 #import "HJChallengeAnswer.h"
 #import "HJNetworkLog.h"
+#import <CoreFoundation/CoreFoundation.h>
 
 typedef void (^HJChallengeCompletion)(NSURLSessionAuthChallengeDisposition disposition, NSURLCredential *credential);
 
@@ -56,10 +57,12 @@ id HJNetworkAskChallengeHandler(HJURLSessionTaskAuthenticationChallengeBlock han
     if (!result || ![answer takeCompletion]) return nil;
     
     if ([result isKindOfClass:NSURLCredential.class] || [result isKindOfClass:NSError.class]) return result;
-    NSArray<NSNumber *> *dispositions = @[@(NSURLSessionAuthChallengePerformDefaultHandling),
-                                          @(NSURLSessionAuthChallengeCancelAuthenticationChallenge),
-                                          @(NSURLSessionAuthChallengeRejectProtectionSpace)];
-    if ([dispositions containsObject:result]) return result;
+    if ([result isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)result) != CFBooleanGetTypeID()) {
+        NSArray<NSNumber *> *dispositions = @[@(NSURLSessionAuthChallengePerformDefaultHandling),
+                                              @(NSURLSessionAuthChallengeCancelAuthenticationChallenge),
+                                              @(NSURLSessionAuthChallengeRejectProtectionSpace)];
+        if ([dispositions containsObject:result]) return result;
+    }
     
     HJLog(nil, @"The certificate is refused, sessionAuthenticationChallengeHandler must not return %@", result);
     return @(NSURLSessionAuthChallengeCancelAuthenticationChallenge);

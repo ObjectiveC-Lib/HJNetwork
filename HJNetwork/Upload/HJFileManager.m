@@ -80,11 +80,15 @@ static BOOL HJCheckPath(NSString *path, NSError **error) {
     return [self listFilesInDirectoryAtPath:[self cachesDir] deep:deep];
 }
 
-+ (NSArray *)listFilesInCoustomDirectoryByDeep:(NSString*)path deepBool:(BOOL)deep{
++ (NSArray *)listFilesInCustomDirectoryAtPath:(NSString *)path deep:(BOOL)deep {
     if (![HJFileManager isExistsAtPath:path]) {
         return @[];
     }
     return [self listFilesInDirectoryAtPath:path deep:deep];
+}
+
++ (NSArray *)listFilesInCoustomDirectoryByDeep:(NSString *)path deepBool:(BOOL)deep {
+    return [self listFilesInCustomDirectoryAtPath:path deep:deep];
 }
 
 #pragma mark - 获取文件属性
@@ -315,10 +319,17 @@ static BOOL HJCheckPath(NSString *path, NSError **error) {
 }
 
 + (BOOL)isEmptyItemAtPath:(NSString *)path error:(NSError *__autoreleasing *)error {
-    return ([self isFileAtPath:path error:error] &&
-            [[self sizeOfItemAtPath:path error:error] unsignedLongLongValue] == 0) ||
-    ([self isDirectoryAtPath:path error:error] &&
-     [[self listFilesInDirectoryAtPath:path deep:NO] count] == 0);
+    NSDictionary *attributes = [self attributesOfItemAtPath:path error:error];
+    if (!attributes) return NO;
+    NSString *type = attributes[NSFileType];
+    if ([type isEqualToString:NSFileTypeRegular]) {
+        return [attributes[NSFileSize] unsignedLongLongValue] == 0;
+    }
+    if ([type isEqualToString:NSFileTypeDirectory]) {
+        NSArray *contents = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:path error:error];
+        return contents != nil && contents.count == 0;
+    }
+    return NO;
 }
 
 + (BOOL)isDirectoryAtPath:(NSString *)path {
@@ -326,7 +337,7 @@ static BOOL HJCheckPath(NSString *path, NSError **error) {
 }
 
 + (BOOL)isDirectoryAtPath:(NSString *)path error:(NSError *__autoreleasing *)error {
-    return ([self attributeOfItemAtPath:path forKey:NSFileType error:error] == NSFileTypeDirectory);
+    return [[self attributeOfItemAtPath:path forKey:NSFileType error:error] isEqualToString:NSFileTypeDirectory];
 }
 
 + (BOOL)isFileAtPath:(NSString *)path {
@@ -334,7 +345,7 @@ static BOOL HJCheckPath(NSString *path, NSError **error) {
 }
 
 + (BOOL)isFileAtPath:(NSString *)path error:(NSError *__autoreleasing *)error {
-    return ([self attributeOfItemAtPath:path forKey:NSFileType error:error] == NSFileTypeRegular);
+    return [[self attributeOfItemAtPath:path forKey:NSFileType error:error] isEqualToString:NSFileTypeRegular];
 }
 
 + (BOOL)isExecutableItemAtPath:(NSString *)path {
@@ -374,20 +385,44 @@ static BOOL HJCheckPath(NSString *path, NSError **error) {
 }
 
 + (NSNumber *)sizeOfDirectoryAtPath:(NSString *)path error:(NSError *__autoreleasing *)error {
-    if ([self isDirectoryAtPath:path error:error]) {
-        NSArray *subPaths = [self listFilesInDirectoryAtPath:path deep:YES];
-        NSEnumerator *contentsEnumurator = [subPaths objectEnumerator];
-        
-        NSString *file;
-        unsigned long long int folderSize = 0;
-        
-        while (file = [contentsEnumurator nextObject]) {
-            NSDictionary *fileAttributes = [[NSFileManager defaultManager] attributesOfItemAtPath:[path stringByAppendingPathComponent:file] error:nil];
-            folderSize += [[fileAttributes objectForKey:NSFileSize] unsignedLongLongValue];
+    if (![self isDirectoryAtPath:path error:error]) return nil;
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    if (![fileManager contentsOfDirectoryAtPath:path error:error]) return nil;
+
+    __block NSError *enumerationError = nil;
+    NSURL *dirURL = [NSURL fileURLWithPath:path isDirectory:YES];
+    NSArray<NSURLResourceKey> *keys = @[NSURLIsRegularFileKey, NSURLIsSymbolicLinkKey, NSURLFileSizeKey];
+    NSDirectoryEnumerator<NSURL *> *enumerator = [fileManager enumeratorAtURL:dirURL
+                                                   includingPropertiesForKeys:keys
+                                                                      options:0
+                                                                 errorHandler:^BOOL(NSURL *url, NSError *err) {
+        enumerationError = err;
+        return NO;
+    }];
+    unsigned long long folderSize = 0;
+    for (NSURL *itemURL in enumerator) {
+        @autoreleasepool {
+            NSNumber *isRegular = nil;
+            if (![itemURL getResourceValue:&isRegular forKey:NSURLIsRegularFileKey error:&enumerationError]) {
+                break;
+            }
+            NSNumber *isSymlink = nil;
+            if (![itemURL getResourceValue:&isSymlink forKey:NSURLIsSymbolicLinkKey error:&enumerationError]) {
+                break;
+            }
+            if (!isRegular.boolValue || isSymlink.boolValue) continue;
+            NSNumber *fileSize = nil;
+            if (![itemURL getResourceValue:&fileSize forKey:NSURLFileSizeKey error:&enumerationError]) {
+                break;
+            }
+            folderSize += fileSize.unsignedLongLongValue;
         }
-        return [NSNumber numberWithUnsignedLongLong:folderSize];
     }
-    return nil;
+    if (enumerationError) {
+        if (error) *error = enumerationError;
+        return nil;
+    }
+    return @(folderSize);
 }
 
 + (NSString *)sizeFormattedOfItemAtPath:(NSString *)path {

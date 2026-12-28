@@ -12,6 +12,14 @@ extern NSURLCacheStoragePolicy HJCacheStoragePolicyForRequestAndResponse(NSURLRe
     BOOL                        cacheable;
     NSURLCacheStoragePolicy     result;
     
+    // Only GET and HEAD responses may be cached.
+    NSString *method = request.HTTPMethod;
+    BOOL cacheableMethod = !method ||
+                           [method caseInsensitiveCompare:@"GET"] == NSOrderedSame ||
+                           [method caseInsensitiveCompare:@"HEAD"] == NSOrderedSame;
+    if (!cacheableMethod) {
+        return NSURLCacheStorageNotAllowed;
+    }
     
     // First determine if the request is cacheable based on its status code.
     switch ([response statusCode]) {
@@ -35,7 +43,7 @@ extern NSURLCacheStoragePolicy HJCacheStoragePolicyForRequestAndResponse(NSURLRe
     // IMPORTANT: We can't rely on -rangeOfString: returning valid results if the target
     // string is nil, so we have to explicitly test for nil in the following two cases.
     if (cacheable) {
-        NSString *responseHeader = [[response allHeaderFields][@"Cache-Control"] lowercaseString];
+        NSString *responseHeader = [[response valueForHTTPHeaderField:@"Cache-Control"] lowercaseString];
         if ((responseHeader != nil) && [responseHeader rangeOfString:@"no-store"].location != NSNotFound) {
             cacheable = NO;
         }
@@ -43,7 +51,7 @@ extern NSURLCacheStoragePolicy HJCacheStoragePolicyForRequestAndResponse(NSURLRe
     
     // If we still think it might be cacheable, look at the "Cache-Control" header in the request.
     if (cacheable) {
-        NSString *requestHeader = [[request allHTTPHeaderFields][@"Cache-Control"] lowercaseString];
+        NSString *requestHeader = [[request valueForHTTPHeaderField:@"Cache-Control"] lowercaseString];
         // no-cache only asks for a revalidation, the answer may be stored
         if ((requestHeader != nil) && [requestHeader rangeOfString:@"no-store"].location != NSNotFound) {
             cacheable = NO;

@@ -47,7 +47,8 @@
 }
 
 - (NSString *)hostHeader {
-    return self.hasDefaultPort ? self.host : [self.host stringByAppendingString:self.port];
+    NSString *host = [self.host containsString:@":"] ? [NSString stringWithFormat:@"[%@]", self.host] : self.host;
+    return self.hasDefaultPort ? host : [host stringByAppendingString:self.port];
 }
 
 @end

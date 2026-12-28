@@ -61,8 +61,10 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 @end
 
 
-///  Track the status of a request
-///  All the delegate methods will be called on the main queue.
+///  Track the status of a request.
+///  `requestWillStart:` is called synchronously on the calling thread of `start`.
+///  `requestWillStop:` and `requestDidStop:` are called synchronously on the calling thread of `stop`,
+///  or on the main queue when the request finishes normally.
 @protocol HJRequestAccessory <NSObject>
 @optional
 - (void)requestWillStart:(id)request;
@@ -79,6 +81,10 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 @property (nonatomic, strong, readonly, nullable) NSURLRequest *currentRequest;
 @property (nonatomic, strong, readonly, nullable) NSURLRequest *originalRequest;
 /// The cache policy of the receiver. Default is NSURLRequestUseProtocolCachePolicy
+/// It is about the URL cache of the system, which a request with a DNS node does not read: domains with the same node would get
+/// the answers of each other. The answer is stored under the original URL. NSURLRequestReturnCacheDataDontLoad uses no node and
+/// finds it there; the URL of that response is the one of the node.
+/// The cache of HJBaseRequest goes by the original URL and is not affected.
 @property (nonatomic, assign) NSURLRequestCachePolicy requestCachePolicy;
 
 @property (nonatomic, strong, readonly, nullable) NSHTTPURLResponse *response;
@@ -116,6 +122,7 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 @property (nonatomic, strong, nullable) NSDictionary *userInfo;
 
 @property (nonatomic, assign) HJRequestPriority requestPriority;
+///  Thread-safe. Getter returns a copy and setter copies the array; use `addAccessory:` or assign this property to modify.
 @property (nonatomic, strong, nullable) NSMutableArray<id<HJRequestAccessory>> *requestAccessories;
 
 @property (nonatomic, weak, nullable) id<HJRequestDelegate> delegate;
@@ -138,6 +145,9 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 ///              Changing request headers, including Cache-Control, starts a separate download. A session cookie
 ///              for the URL disables resume data reuse and storage. Redirects, Set-Cookie and Vary naming Cookie
 ///              or * prevent saving resume data.
+///              The system continues at the address the data came from, so with another DNS node than before the
+///              download starts over. The path within the sandbox identifies the resume data, so it is found after the
+///              system has moved the sandbox, for example with an update of the app.
 ///              When downloads share resume data, an older one can't change it once a newer one has used or saved it, or
 ///              has finished. The progress of the older one is kept if the newer one ends without any.
 ///              Resume data is used once. If the app ends while a download continues, the next one starts over.
@@ -202,6 +212,7 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 ///  Optional CDN URL for request.
 - (NSString *)cdnUrl;
 
+///  The address to connect to, nil: `dnsNodeBlock` of HJNetworkConfig is asked. Only with `useDNS`. See HJDNSNode.
 - (nullable HJDNSNode *)dnsNode;
 
 ///  Request timeout interval. Default is 60s.
@@ -211,7 +222,7 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 - (nullable id)requestArgument;
 
 ///  Override this method to filter requests with certain arguments when caching.
-- (id)cacheFileNameFilterForRequestArgument:(id)argument;
+- (nullable id)cacheFileNameFilterForRequestArgument:(nullable id)argument;
 
 - (HJRequestMethod)requestMethod;
 
@@ -225,8 +236,17 @@ typedef void(^HJRequestCompletionBlock)(__kindof HJCoreRequest *request);
 ///  Additional HTTP request header field.
 - (nullable NSDictionary<NSString *, NSString *> *)requestHeaderFieldValueDictionary;
 
-///  Use this to build custom request. If this method return non-nil value, `requestUrl`, `requestTimeoutInterval`, `requestCachePolicy`,
-///  `requestArgument`, `allowsCellularAccess`, `requestMethod`, `requestSerializerType` and `HTTPShouldHandleCookies` will all be ignored.
+///  Use this to build custom request. A non-nil value is sent as it is: set the URL, method, headers, body, timeout, cache policy,
+///  cellular access and cookie handling in it. Everything that would otherwise build the request is ignored:
+///  - `requestUrl`, `baseUrl`, `cdnUrl`, `useCDN`, and `baseUrl`, `cdnUrl` and `urlFilters` of HJNetworkConfig
+///  - `useDNS`, `dnsNode` and `dnsNodeBlock` of HJNetworkConfig: the host is not mapped to an IP address
+///  - `requestMethod`, `requestArgument`, `constructingBodyBlock`, `requestSerializerType`
+///  - `requestHeaderFieldValueDictionary`, `requestAuthorizationHeaderFieldArray`
+///  - `requestTimeoutInterval`, `requestCachePolicy`, `allowsCellularAccess`, `HTTPShouldHandleCookies`
+///  - `cacheFileNameFilterForRequestArgument:`
+///
+///  What concerns the response and the transfer still applies, such as `responseSerializerType`, the validators, the cache of
+///  HJBaseRequest, `uploadProgressBlock` and, for GET, `resumableDownloadPath`.
 - (nullable NSURLRequest *)buildCustomUrlRequest;
 
 - (BOOL)useCDN;

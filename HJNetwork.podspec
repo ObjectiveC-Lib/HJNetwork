@@ -26,6 +26,7 @@ Pod::Spec.new do |s|
   s.subspec 'Common' do |ss|
     ss.source_files = 'HJNetwork/Common/**/*.{h,m}'
     ss.private_header_files = 'HJNetwork/Common/Internal/*.h'
+    ss.framework = 'Security'
     ss.resource_bundles = { 'HJNetworkCommon' => 'HJNetwork/Resources/Common/PrivacyInfo.xcprivacy' }
     ss.dependency 'AFNetworking', '~> 4.0', '>= 4.0.4'
   end
@@ -50,6 +51,7 @@ Pod::Spec.new do |s|
   s.subspec 'Protocol' do |ss|
     ss.source_files = 'HJNetwork/Protocol/*.{h,m}'
     ss.private_header_files = 'HJNetwork/Protocol/HJ{CacheStoragePolicy,CanonicalRequest,CustomScheme,URLProtocolPrivate,URLSessionDemux}.h'
+    ss.framework = 'Security'
     ss.dependency 'HJNetwork/Common'
   end
   
@@ -81,6 +83,7 @@ Pod::Spec.new do |s|
   s.subspec 'Upload' do |ss|
     ss.source_files = 'HJNetwork/Upload/**/*.{h,m}'
     ss.private_header_files = 'HJNetwork/Upload/HJUploadPrivate.h'
+    ss.framework = 'UniformTypeIdentifiers'
     ss.resource_bundles = { 'HJNetworkUpload' => 'HJNetwork/Resources/Upload/PrivacyInfo.xcprivacy' }
     ss.dependency 'HJNetwork/Request'
     ss.dependency 'HJTask', '~> 2.2'

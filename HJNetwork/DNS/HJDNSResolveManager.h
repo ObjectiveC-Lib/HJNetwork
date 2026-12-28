@@ -22,6 +22,11 @@ typedef void (^HJDNSRemoteDictBlock)(NSString *_Nullable dnsRemoteUrl, HJDNSDict
 ///  Replaces domains by the addresses they are mapped to. Thread-safe.
 ///  Keys look like `scheme://host` or `scheme://host:port`, addresses as well; these can also have a path that is put in
 ///  front of the one of the request. Case, a `/` at the end and the default port make no difference. Other entries are ignored.
+///
+///  @note HTTPS IP-direct limitation (SNI): When a domain is mapped to a literal IP address over HTTPS, URLSession
+///  connects to the IP without sending the original domain in the TLS SNI extension. In multi-tenant or CDN setups
+///  where the server selects its TLS certificate based on SNI, the server may present a default or mismatched certificate
+///  and TLS validation will fail. Use IP-direct HTTPS only with dedicated IPs/certificates or map to a domain alias instead.
 @interface HJDNSResolveManager : NSObject
 
 ///  Logs each lookup and each report, if HJNetworkLog.enabled is YES as well. Default NO.
@@ -52,7 +57,8 @@ typedef void (^HJDNSRemoteDictBlock)(NSString *_Nullable dnsRemoteUrl, HJDNSDict
 
 ///  The URL to use and the Host header that belongs to it, with the port if it is not the default one of the scheme.
 ///  The URL is unchanged when there is no usable address.
-///  `scheme://host@ip/path` stands for that ip with this Host header.
+///  `scheme://host@ip/path` stands for that ip with this Host header. Such a request neither reads nor writes the URL cache of the
+///  system, so it is always sent, and fails with NSURLRequestReturnCacheDataDontLoad.
 - (nullable HJDNSNode *)resolveURL:(NSURL *)originalURL;
 
 ///  Reports a URL that could not be reached. The host is the one that was asked for; without it, the one in the URL.

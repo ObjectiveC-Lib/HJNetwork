@@ -45,14 +45,18 @@
     return self;
 }
 
-/// The host for http and https, the scheme for everything else; nil if this is not usable
+/// Namespaced key: "host:<host>" for http/https URLs, "scheme:<scheme>" for custom schemes (bare or URL); nil if unusable
 - (nullable NSString *)keyForURLString:(NSString *)urlString {
     if (![urlString isKindOfClass:[NSString class]] || urlString.length == 0) return nil;
     
     NSURL *url = [NSURL URLWithString:urlString];
     NSString *scheme = url.scheme.lowercaseString;
-    BOOL isHTTP = [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
-    return ((isHTTP ? url.host : scheme) ?: urlString).lowercaseString;
+    if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) {
+        return url.host.length > 0 ? [@"host:" stringByAppendingString:url.host.lowercaseString] : nil;
+    }
+    NSString *customScheme = scheme.length > 0 ? scheme : urlString.lowercaseString;
+    if ([customScheme isEqualToString:@"http"] || [customScheme isEqualToString:@"https"]) return nil;
+    return [@"scheme:" stringByAppendingString:customScheme];
 }
 
 - (void)registerScheme:(NSString *)urlString selector:(SEL)selector {

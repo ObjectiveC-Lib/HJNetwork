@@ -39,7 +39,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)cancelRequest:(HJCoreRequest *)request;
 - (void)cancelAllRequests;
 
-- (NSString *)buildRequestUrl:(HJCoreRequest *)request;
+- (nullable NSString *)buildRequestUrl:(HJCoreRequest *)request;
 
 ///  Where the data of downloads that were interrupted is kept. Delete its contents to start them from the beginning.
 - (nullable NSString *)incompleteDownloadTempCacheFolder;

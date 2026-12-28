@@ -170,12 +170,19 @@ static sec_identity_t HJTestIdentity(void) {
         [[line substringFromIndex:colon.location + 1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
     }
     
-    NSData *body = [buffer subdataWithRange:NSMakeRange(NSMaxRange(end), buffer.length - NSMaxRange(end))];
-    if ([headers[@"transfer-encoding"] isEqualToString:@"chunked"]) {
+    // Copied only at the end, not for each part that arrives: see HJTestLength for what many large copies do
+    NSUInteger length = buffer.length - NSMaxRange(end);
+    BOOL isChunked = [headers[@"transfer-encoding"] isEqualToString:@"chunked"];
+    if (isChunked) {
+        NSData *last = [NSData dataWithBytes:"0\r\n\r\n" length:5];
+        if (length < last.length || ![[buffer subdataWithRange:NSMakeRange(buffer.length - last.length, last.length)] isEqualToData:last]) return nil;
+    } else if (length < (NSUInteger)[headers[@"content-length"] integerValue]) {
+        return nil;
+    }
+    NSData *body = [buffer subdataWithRange:NSMakeRange(NSMaxRange(end), length)];
+    if (isChunked) {
         body = [self decodeChunks:body];
         if (!body) return nil;
-    } else if (body.length < (NSUInteger)[headers[@"content-length"] integerValue]) {
-        return nil;
     }
     
     NSArray<NSString *> *start = [lines[0] componentsSeparatedByString:@" "];
